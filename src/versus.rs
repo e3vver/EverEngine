@@ -175,6 +175,16 @@ pub fn visit(url: &Url, file: Option<&Path>) -> Result<String> {
             &mut token,
         )?;
         let (tx, rx) = channel();
+        if file.is_none() {
+            let dom = tx.clone();
+            web.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(
+                &DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
+                    let _ = dom.send(true);
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
         web.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
                 if let Some(a) = args {
@@ -222,7 +232,7 @@ pub fn visit(url: &Url, file: Option<&Path>) -> Result<String> {
         ensure!(wait(rx, 30)?, "Не удалось открыть VSTHEMES");
         let loaded = Instant::now();
         loop {
-            let state=eval(&web,r#"document.readyState==='complete' && !document.title.includes('Загрузка') && !!document.body"#).unwrap_or_default();
+            let state=eval(&web,if file.is_none(){r#"document.readyState!=='loading' && !document.title.includes('Загрузка') && !!document.body && (document.readyState==='complete'||!!document.querySelector('a[href*="/wallpapers/"][href*=".html"] img'))"#}else{r#"document.readyState==='complete' && !document.title.includes('Загрузка') && !!document.body"#}).unwrap_or_default();
             if state == "true" {
                 break;
             }

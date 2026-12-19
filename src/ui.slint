@@ -176,7 +176,15 @@ export component Engine inherits Window {
     in property<[Tile]> goods;
     in property<bool> shop-more;
     in property<bool> shop-busy;
-    in property<int> shop-number;
+    in property<bool> shop-retry;
+    in property<bool> shop-fetching;
+    in-out property<length> shop-goal;
+    private property<length> shop-row:min(292px,main.width*0.17 + 74px);
+    private property<length> shop-limit:max(0px,ceil(root.goods.length/3)*shop-row - main.height + 155px);
+    private property<length> shop-pos:clamp(root.shop-goal,0px,root.shop-limit);
+    animate shop-pos {duration:255ms;easing:cubic-bezier(0.18,0.82,0.24,1);}
+    out property<int> shop-first:floor(shop-pos/shop-row)*3;
+    out property<int> shop-end:shop-first + 3*(ceil((main.height - 155px)/shop-row)+1);
     in property<int> shop-source;
     in property<string> shop-info;
     in-out property<bool> ultra:true;
@@ -409,12 +417,14 @@ export component Engine inherits Window {
                 if root.shop-query!="":Button{x:parent.width - 33px;y:3px;height:30px;width:30px;plain:true;label:"×";enabled:!root.shop-busy;clicked=>{root.shop-query="";root.cmd("shop-search",0);}}
             }
             Button{x:parent.width - 84px;y:57px;width:84px;height:36px;primary:true;label:"Найти";enabled:!root.shop-busy;clicked=>{root.cmd("shop-search",0);}}
-            if root.goods.length>0:ScrollView{
-                x:0;y:110px;width:parent.width;height:parent.height - 165px;
-                content-width:self.visible-width;content-height:ceil(root.goods.length/3)*(card-height + 13px);
-                property<length> card-height:min(279px,self.visible-width*0.17 + 61px);
-                for tile[i] in root.goods:Box{
-                    width:(parent.width - 32px)/3;height:card-height;x:mod(i,3)*(self.width + 13px);y:floor(i/3)*(self.height + 13px);clip:true;
+            if root.goods.length>0:Rectangle{
+                x:0;y:110px;width:parent.width;height:parent.height - 155px;clip:true;
+                TouchArea{width:100%;height:100%;scroll-event(e)=>{root.shop-goal=clamp(root.shop-goal - e.delta-y * 1.65,0px,root.shop-limit);accept}
+                for slot in min(root.goods.length,3*(ceil(self.height/root.shop-row)+2)):Box{
+                    property<int> i:root.shop-first + slot;
+                    property<Tile> tile:root.goods[min(self.i,root.goods.length - 1)];
+                    visible:i<root.goods.length;
+                    width:(parent.width - 32px)/3;height:root.shop-row - 13px;x:mod(i,3)*(self.width + 13px);y:floor(i/3)*root.shop-row - root.shop-pos;clip:true;
                     Rectangle{x:1px;y:1px;width:parent.width - 2px;height:parent.height - 62px;background:#1a1b22;
                         Image{source:tile.image;width:100%;height:100%;image-fit:cover;}
                         if tile.active && root.ultra && root.shop-source!=3:Rectangle{x:10px;y:10px;border-radius:5px;width:39px;height:22px;background:#090a0dba;Label{text:"4K";font-weight:600;font-size:10px;horizontal-alignment:center;}}
@@ -423,22 +433,22 @@ export component Engine inherits Window {
                     Label{x:13px;y:parent.height - 56px;height:51px;width:parent.width - 141px;wrap:word-wrap;font-size:10.5px;text:tile.title;}
                     Button{x:parent.width - 118px;y:parent.height - 47px;height:34px;width:107px;enabled:!root.shop-busy;selected:true;label:"Установить";clicked=>{root.cmd("shop-install",i);}}
                 }
-            }
+                if root.shop-limit>0px:Rectangle{width:3px;x:parent.width - 4px;height:max(22px,parent.height*parent.height/(parent.height + root.shop-limit));y:(parent.height - self.height)*root.shop-pos/root.shop-limit;background:#ffffff48;border-radius:2px;}
+            }}
             if root.goods.length==0:Box{x:0;y:110px;width:parent.width;height:parent.height - 165px;
                 Label{y:parent.height/2 - 43px;height:45px;width:parent.width - 35px;wrap:word-wrap;horizontal-alignment:center;text:root.shop-info;}
                 if !root.shop-busy:Button{width:181px;y:parent.height/2 + 19px;height:36px;label:"Повторить";clicked=>{root.cmd("shop-refresh",0);}}
             }
             if root.goods.length>0:Muted{x:0;y:parent.height - 42px;height:43px;width:parent.width - 294px;wrap:word-wrap;text:root.shop-info;}
-            Button{x:parent.width - 274px;y:parent.height - 36px;width:91px;height:36px;label:"Назад";enabled:root.shop-number>1 && !root.shop-busy;clicked=>{root.cmd("shop-prev",0);}}
-            Label{x:parent.width - 181px;y:parent.height - 36px;width:89px;height:36px;horizontal-alignment:center;text:"Стр. "+root.shop-number;}
-            Button{x:parent.width - 90px;y:parent.height - 36px;width:90px;height:36px;label:"Далее";enabled:root.shop-more && !root.shop-busy;clicked=>{root.cmd("shop-next",0);}}
+            if root.shop-retry:Button{x:parent.width - 145px;y:parent.height - 36px;width:145px;height:36px;label:"Повторить";clicked=>{root.cmd("shop-next",0);}}
+            if !root.shop-retry && root.goods.length>0:Muted{x:parent.width - 240px;y:parent.height - 42px;width:240px;height:43px;horizontal-alignment:right;text:root.shop-fetching ? "Загружаю ещё…" : root.shop-more ? "" : "Конец ленты";}
         }
         if root.page==3:Rectangle{
             Heading{x:0;y:0;height:37px;font-size:21px;text:"О программе";}
             Box{x:0;y:60px;width:100%;height:parent.height - 60px;
                 Image{y:45px;width:85px;height:85px;source:@image-url("icons/ever.svg");}
                 Heading{y:146px;height:35px;font-size:24px;text:"EverEngine";}
-                Muted{y:190px;height:22px;text:"1.4.0   ·   Rust   /   Slint   /   Direct3D 11";}
+                Muted{y:190px;height:22px;text:"1.4.1   ·   Rust   /   Slint   /   Direct3D 11";}
                 Label{y:244px;text:"Локальные живые обои и редактор сцен для Windows";}
                 Muted{y:277px;text:"Unbounded   ·   SIL Open Font License 1.1";}
                 Button{y:323px;height:37px;width:204px;label:"GitHub  ·  e3vver";clicked=>{root.cmd("github",0);}}

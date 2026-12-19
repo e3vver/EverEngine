@@ -186,6 +186,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let delay = Duration::from_millis(if !a.visible {
                     400
+                } else if u.get_page() == 4 {
+                    40
                 } else if u.get_page() >= 2 {
                     150
                 } else {

@@ -59,7 +59,7 @@ fn ui_snapshots() -> anyhow::Result<()> {
     snap("library", &mut app)?;
     ui.set_page(4);
     ui.set_shop_info("MotionBGs  ·  Видео MP4".into());
-    ui.set_shop_number(1);
+
     ui.set_shop_more(true);
     ui.set_goods(slint::ModelRc::new(slint::VecModel::from(
         (0..5)
@@ -312,8 +312,9 @@ fn ui_snapshots() -> anyhow::Result<()> {
         other.set_page(4);
         let live = std::env::var_os("EVERENGINE_VS_TEST").is_some();
         if live {
-            other.set_shop_query("космос".into());
-            again.cmd(&other, "shop-search", 0)?;
+            other.show()?;
+            win.set_size(PhysicalSize::new(1050, 680));
+            again.cmd(&other, "shop-source", 3)?;
         } else {
             again.cmd(&other, "shop-source", 2)?;
         }
@@ -337,6 +338,29 @@ fn ui_snapshots() -> anyhow::Result<()> {
         if live {
             assert!(other.get_shop_more());
             assert_eq!(other.get_shop_source(), 3);
+            let first = other.get_goods().row_data(0).unwrap().title;
+            println!("First six covers {:?}", start.elapsed());
+            other
+                .window()
+                .dispatch_event(platform::WindowEvent::PointerScrolled {
+                    position: slint::LogicalPosition::new(345., 302.),
+                    delta_x: 0.,
+                    delta_y: -690.,
+                });
+            assert!(other.get_shop_goal() > 0.);
+            while other.get_goods().row_count() <= 24 {
+                platform::update_timers_and_animations();
+                again.tick(&other);
+                anyhow::ensure!(start.elapsed().as_secs() < 65, "{}", other.get_shop_info());
+                thread::sleep(Duration::from_millis(32));
+            }
+            assert_eq!(other.get_goods().row_data(0).unwrap().title, first);
+            assert!(other.get_shop_goal() > 0.);
+            println!(
+                "Continuous feed {} cards {:?}",
+                other.get_goods().row_count(),
+                start.elapsed()
+            );
         }
         again.cmd(&other, "page", 0)?;
     }
