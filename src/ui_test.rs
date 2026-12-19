@@ -69,7 +69,7 @@ fn ui_snapshots() -> anyhow::Result<()> {
     snap("store-layout", &mut app)?;
     ui.set_shop_source(3);
     ui.set_shop_query("Космос".into());
-    ui.set_shop_info("VSTHEMES  ·  Оригинал  ·  ZIP распакуется автоматически".into());
+    ui.set_shop_info("".into());
     snap("store-search", &mut app)?;
     ui.set_shop_query("".into());
     ui.set_page(0);

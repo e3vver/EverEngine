@@ -1,6 +1,6 @@
 [package]
 name = "EverEngine"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2024"
 description = "Local animated wallpapers and scene editor for Windows"
 repository = "https://github.com/e3vver/EverEngine"

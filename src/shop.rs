@@ -236,7 +236,7 @@ impl Shop {
                             if p.mirror {
                                 "VSTHEMES  ·  Лента Telegram"
                             } else if self.source == 3 {
-                                "VSTHEMES  ·  ZIP распакуется автоматически"
+                                ""
                             } else {
                                 "MotionBGs  ·  Видео MP4"
                             }
