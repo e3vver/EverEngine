@@ -72,6 +72,22 @@ fn render_local() -> anyhow::Result<()> {
         if !r.idle() {
             assert_ne!(first, last);
         }
+        if matches!(i, 0 | 2) {
+            r.draw(0.5, 0)?;
+            let previous = r.pixels()?;
+            r.hover([0.45, 0.28]);
+            r.draw(0.5, 0)?;
+            let next = r.pixels()?;
+            assert!(
+                previous
+                    .iter()
+                    .zip(next)
+                    .filter(|(a, b)| a.abs_diff(*b) > 3)
+                    .count()
+                    > 1000
+            );
+            println!("{} reacts to hover with time frozen", s.name);
+        }
         let mut isolated = s.clone();
         isolated.layers.retain(|l| {
             l.motion

@@ -184,6 +184,18 @@ impl Movie {
             Ok(true)
         }
     }
+    #[cfg(test)]
+    pub fn audio_playing(&self) -> bool {
+        unsafe {
+            self.engine.HasAudio().as_bool()
+                && !self.engine.GetMuted().as_bool()
+                && !self.engine.IsPaused().as_bool()
+                && self.engine.GetCurrentTime() > 0.03
+        }
+    }
+    pub fn has_audio(&self) -> bool {
+        unsafe { self.engine.HasAudio().as_bool() }
+    }
     pub fn volume(&mut self, level: f32) -> Result<()> {
         let v = level.clamp(0., 1.);
         if self.gain == v {

@@ -2,7 +2,13 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const SHADERS: [&str; 5] = ["Северное сияние", "Затмение", "Шёлк", "Дюны", "Туман"];
+pub const SHADERS: [&str; 5] = [
+    "Спектр",
+    "Гравитация",
+    "Ртуть",
+    "Летний вечер",
+    "Нефритовый туман",
+];
 pub const PARTICLES: [&str; 6] = ["Звёзды", "Искры", "Дождь", "Сердца", "Снег", "Светлячки"];
 pub const EFFECTS: [&str; 8] = [
     "Без эффекта",
@@ -316,7 +322,7 @@ impl Default for Sound {
         Self {
             enabled: false,
             volume: 35,
-            window: 0,
+            window: 2,
             maximized: 0,
             fullscreen: 0,
             battery: 2,
@@ -398,6 +404,9 @@ pub struct Library {
     pub selected: usize,
     pub active: Option<Scene>,
     pub prefs: Prefs,
+    pub originals: std::collections::BTreeMap<usize, Scene>,
+    pub selected_layer: Option<usize>,
+    pub edition: u8,
 }
 impl Default for Library {
     fn default() -> Self {
@@ -406,6 +415,9 @@ impl Default for Library {
             selected: 0,
             active: None,
             prefs: Prefs::default(),
+            originals: Default::default(),
+            selected_layer: None,
+            edition: 0,
         }
     }
 }
@@ -442,6 +454,8 @@ mod tests {
         p.sound.enabled = true;
         p.sound.volume = 80;
         assert_eq!(p.sound.level(false, false, false, false), 0.8);
+        assert_eq!(p.sound.level(true, false, false, false), 0.8);
+        p.sound.window = 0;
         assert_eq!(p.sound.level(true, false, false, false), 0.);
         p.sound.window = 2;
         p.sound.battery = 1;

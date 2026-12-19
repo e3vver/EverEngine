@@ -96,83 +96,124 @@ Varying vertex(uint id : SV_VertexID, uint inst : SV_InstanceID) {
     return o;
 }
 
-float3 sky(float2 uv,float t) {
-    float2 q=uv;
-    float3 col=lerp(float3(.018,.035,.092),float3(.16,.27,.39),q.y*q.y);
-    float mist=noise(q*float2(5.,3.)+t*.13);
-    col+=.064*mist*float3(.4,.65,1.);
-    [unroll] for(int i=0;i<3;i++){
-        float x=q.x+q.y*(.22+.055*i)+i*.24-.1;
-        float w=sin(x*6.6+t*.36+i*1.1);
-        float band=.42+.15*w+.062*sin(x*11.-t*.21+i*.46)+.026*sin(x*18.+t*.42)+i*.062;
-        float dy=band-q.y;
-        float threads=noise(float2(x*155.,t*.38+i));
-        float glow=exp(-abs(dy)*8.2)*smoothstep(-.02,.08,dy);
-        float halo=exp(-abs(dy)*10.);
-        float3 hue=lerp(float3(.015,.94,.76),float3(.43,.18,1.),saturate(.31+.5*w+dy*2.+.14*i));
-        float striation=(.38+.62*threads)*(.72+.28*sin(x*64.+t*.4));
-        col+=hue*(glow*(.60+striation)+.18*halo+.17*exp(-abs(dy)*53.))*(.48+.38*sin(4.+x*8.+t*.23+i));
-    }
-    col+=float3(.32,.23,.37)*exp(-abs(q.y-.775)*13.);
-    float x=uv.x*aspect;
-    float ridge=.83-.22*abs(uv.x-.52)-.095*noise(float2(x*5.,.8))-.024*noise(float2(x*32.,8.))-.006*noise(float2(x*215.,1.));
-    float low=.895-.21*abs(uv.x-.62)-.115*noise(float2(x*4.3,1.1))-.036*noise(float2(x*17.,3.))-.011*noise(float2(x*106.,.3));
-    if(q.y>ridge) col=lerp(float3(.125,.153,.24),float3(.045,.065,.13),saturate((q.y-ridge)*10.));
-    if(q.y>low) col=float3(.012,.024,.052)+.022*mist;
-    if(q.y>.844) {
-        float wave=noise(float2(x*9.,q.y*360.-t));
-        float light=saturate(1.-abs(q.x-.48)*2.);
-        col=lerp(float3(.05,.074,.13),float3(.24,.35,.43),pow(light,2.)*wave);
-        col*=exp(-12.*(q.y-.844));
-    }
-    return col;
+float3 rainbow(float x){
+    return .54+.46*cos(6.283185*(x+float3(.0,.67,.34)));
 }
-float3 eclipse(float2 p,float t) {
-    p.x-=.10;p.y+=.018;
+float3 spectrum(float2 p,float t){
+    float2 m=cursor*float2(aspect,1.);
+    float d=distance(p,m);
+    float warp=exp(-6.*d*d);
+    p.y-=.10*warp*sin(15.*d-t*2.)+m.y*.4*warp;
+    p.x+=.035*warp*cos(t*1.5+17.*d);
+    float u=.33*p.x-t*.066;
+    float3 c=float3(.012,.008,.046)+rainbow(u+.2)*(.025+.12*warp);
+    [unroll]for(int i=0;i<7;i++){
+        float f=i/6.;
+        float x=p.x+.13*f;
+        float y=.146*sin(3.55*x+t*.54+f*1.57)+.069*cos(6.8*x-t*.79+2.35*f);
+        y+=.035*sin(11.*x-t*.66+f*2.)+(.36*f-.18)*(.66+.34*cos(t*.62+3.*x));
+        float r=p.y-y;
+        float3 hue=rainbow(.33*x+.75*f+.25+t*.051+.09*warp);
+        hue*=hue;
+        float halo=exp(-abs(r)*19.);
+        float edge=exp(-abs(r)*346.);
+        float filaments=pow(saturate(.5+.5*cos(r*580.+12.*x+t*1.8)),7.);
+        float ribbon=exp(-abs(r-.009)*64.);
+        c=lerp(c,hue*.26,smoothstep(.002,-.002,r)*ribbon*.34);
+        c+=hue*(halo*.22+edge*1.8+ribbon*(.45+.23*filaments))+.44*edge;
+    }
+    float2 g=rotate(p,-.45)*float2(5.,29.);
+    g.x+=t*1.7;
+    float h=hash2(floor(g));
+    float2 cell=frac(g)-.5;
+    c+=rainbow(h+u)*smoothstep(.72,1.,h)*exp(-abs(cell.y)*32.-abs(cell.x)*9.)*.65;
+    return 1.-exp(-c*(1.15+strength));
+}
+float3 orbit(float2 p,float t){
+    p=rotate(p,.245);
     float r=length(p);
-    float phi=atan2(p.y,p.x);
-    float rays=fbm(float2(cos(phi),sin(phi))*5.7+t*.18);
-    float dist=abs(r-.305);
-    float horizon=exp(-abs(p.y+.015)*16.);
-    float light=pow(saturate(.55+.55*cos(phi+2.44+t*.13)),3.);
-    float3 orange=float3(1.,.365,.116);
-    float3 col=float3(.034,.019,.028)+orange*.06*rays;
-    col+=orange*(.17+.84*light)*exp(-dist*6.)*(.44+rays);
-    col+=float3(1.,.69,.34)*pow(rays,2.)*exp(-dist*23.);
-    col+=orange*.38*horizon;
-    if(r<.305) col=float3(.011,.009,.018)+orange*light*.1*exp(-dist*75.);
-    col+=float3(1.,.73,.46)*(.5+light*3.)*exp(-dist*375.);
-    col+=orange*light*exp(-dist*42.);
-    return col;
+    float a=atan2(p.y,p.x);
+    float3 ember=float3(1.,.251,.065), ice=float3(.25,.36,1.);
+    float3 c=float3(.008,.009,.025)+ice*pow(saturate(.76-r*.69),2.)*.26;
+    float haze=fbm(rotate(p,1.)*float2(1.7,6.)+t*.036);
+    c+=lerp(ice,ember,saturate(p.x+.5))*haze*haze*.28;
+    float2 q=p;
+    q.y+=.14*exp(-abs(p.x)*4.7);
+    float disk=length(q*float2(.85,5.));
+    float bands=noise(float2(disk*125.,t*.11));
+    float plume=.38+.62*noise(float2(p.x*11.+t*.42,disk*20.));
+    c+=ember*pow(saturate(1.-disk),3.)*bands*(1.+strength*2.);
+    float rim=abs(r-.205);
+    float corona=fbm(rotate(p/max(r,.001),t*.115)*3.1+r*17.);
+    c+=lerp(ember,ice,.43+.39*cos(a+.73))*exp(-rim*10.)*(.23+corona*1.3);
+    c*=smoothstep(.2,.206,r);
+    c+=float3(1.,.77,.57)*exp(-rim*410.)*(.65+corona);
+    c+=ember*exp(-rim*92.)*(.5+cos(a+1.6)*.45);
+    float y=p.y-.035-.022*exp(-p.x*p.x*20.)-.003*sin(p.x*13.+t*.4);
+    float beam=exp(-abs(y)*36.)*exp(-abs(p.x)*2.8);
+    float streak=noise(float2(p.x*4.+t*.48,y*430.));
+    c+=ember*beam*(.62+1.46*plume+streak);
+    c+=float3(1.,.85,.56)*exp(-abs(y)*195.-abs(p.x)*2.45)*(1.6+streak);
+    return 1.-exp(-c*1.44);
 }
-float3 satin(float2 p,float t) {
-    float v=p.y+.33*p.x+.13*sin(p.x*3.+t*.37);
-    float3 col=float3(.044,.045,.066);
-    [unroll] for(int i=0;i<6;i++) {
-        float f=(5-i)*.19;
-        float d=v+.23*sin(p.x*3.2+f+t*.21)+.063*sin(p.x*7.+t*.28+f*.75)+f-.52;
-        float k=exp(-abs(d)*9.);
-        float3 silk=lerp(float3(.23,.36,.78),float3(1.,.77,.92),.5+.5*sin(p.x*3.+i+t*.27));
-        col=lerp(col,silk*(.17+.68*k)+.16*k*k*k,smoothstep(-.012,.003,d));
-        col+=silk*.22*exp(-abs(d)*80.);
+float3 mercury(float2 p,float t){
+    float2 m=cursor*float2(aspect,1.);
+    float2 delta=p-m;
+    float d=length(delta);
+    float2 q=rotate(p,.5+.18*sin(t*.2))*2.4;
+    q+=delta/(d+.03)*exp(-3.8*d)*sin(d*31.-t*3.)*(.18+.48*strength);
+    [unroll]for(int i=1;i<=4;i++){
+        float f=i;
+        q+=.72/f*sin(q.yx*(1.36+.42*f)+float2(.8,-.4)*t*.52+f*1.68);
+        q=rotate(q,.6);
     }
-    return col;
+    float phase=q.x*2.7+sin(q.y*3.1+t*.3);
+    float z=.5+.5*sin(phase);
+    float3 c=lerp(float3(.018,.021,.039),float3(.26,.34,.52),pow(z,3.2));
+    c+=float3(.76,.87,1.)*exp(-abs(z-.93)*18.);
+    c+=float3(.77,.55,.44)*exp(-abs(z-.41)*21.)*smoothstep(-.8,.7,q.y);
+    c+=rainbow(q.y*.21+t*.03)*.16*exp(-abs(z-.72)*8.);
+    c+=float3(.27,.58,1.)*exp(-d*6.)*(.65+.35*sin(phase));
+    return c*(1.-.33*dot(p,p));
 }
-float3 desert(float2 p,float t) {
-    float sun=length(p-float2(.21,-.16));
-    float3 col=lerp(float3(.79,.33,.31),float3(1.,.83,.56),p.y+.6);
-    col+=.27*exp(-sun*4.)+.4*saturate((.111-sun)*800.);
-    [unroll]for(int i=0;i<6;i++){
-        float d=p.y-.075*i+.063+.093*sin(p.x*4.+i*1.7+t*.22)+.04*sin(p.x*7.+t*.17+i);
-        if(d>0.)col=lerp(float3(.89,.41,.26),float3(.14,.069,.17),i*.152)*(.67+.34*exp(-d*7.));
+float3 evening(float2 p,float t){
+    p.y+=.09;
+    float2 q=p;
+    float water=smoothstep(.193,.197,q.y);
+    float ripples=noise(float2(q.x*14.+t*.3,q.y*255.-t*.87));
+    if(p.y>.195){q.y=.39-p.y+.033*(ripples-.5);q.x+=.03*(ripples-.5);}
+    float3 c=lerp(float3(.086,.08,.28),float3(.89,.34,.41),smoothstep(-.47,.05,q.y));
+    c=lerp(c,float3(1.,.68,.37),smoothstep(-.12,.21,q.y));
+    float sun=length(q-float2(.17,-.017));
+    c+=float3(1.,.54,.23)*.75*exp(-sun*7.);
+    c=lerp(c,float3(1.,.955,.765),1.-smoothstep(.094,.096,sun));
+    float fog=fbm(q*float2(2.,16.)+float2(-t*.042,.1));
+    c+=float3(.34,.19,.2)*smoothstep(.49,.83,fog);
+    [unroll]for(int i=0;i<4;i++){
+        float f=i;
+        float x=q.x*(3.25+f*.42)+f*5.7;
+        float ridge=.056+f*.066-.164*noise(float2(x,f*3.))-.034*noise(float2(x*4.3,f))-.011*noise(float2(x*29.,.1));
+        ridge+=.115*exp(-abs(q.x-.145)*5.5)-.085*abs(q.x);
+        float3 peak=lerp(float3(.64,.247,.32),float3(.067,.041,.134),f/3.);
+        peak+=float3(.26,.115,.08)*exp(-abs(q.x-.17)*5.)+.07*saturate((q.y-ridge)*10.);
+        c=lerp(c,peak,smoothstep(ridge-.002,ridge+.001,q.y));
     }
-    return col;
+    c=lerp(c,c*float3(.69,.64,.85)+.028*ripples,water);
+    c+=float3(1.,.58,.26)*water*exp(-abs(p.x-.17)*11.)*smoothstep(.59,.87,ripples);
+    return c;
 }
-float3 clouds(float2 p,float t) {
-    p=p*2.+float2(.14*t,.06*t);
-    float f=fbm(p+fbm(p*1.5-t*.14)*2.);
-    float3 col=lerp(float3(.036,.047,.085),float3(.39,.21,.76),smoothstep(.20,.64,f));
-    return lerp(col,float3(1.,.74,.94),smoothstep(.62,.86,f));
+float3 jade(float2 p,float t){
+    float2 q=rotate(p,-.57)*2.35;
+    q.y+=.36*sin(q.x*1.46+t*.24);
+    float a=fbm(q+float2(t*.103,-t*.048));
+    float b=fbm(q*1.5+2.3*a-float2(.11,.07)*t);
+    float cloud=fbm(q*1.75+float2(2.4*a,2.7*b)+t*.048);
+    float v=.56*cloud+.29*b+.15*a-.19*abs(q.y);
+    float3 c=lerp(float3(.005,.017,.041),float3(.014,.22,.249),smoothstep(.015,.43,v));
+    c=lerp(c,float3(.205,.813,.66),smoothstep(.39,.66,v));
+    c+=float3(.77,.82,.59)*smoothstep(.54,.89,v)*(.67+strength);
+    c+=float3(.57,.34,.12)*exp(-abs(v-.51)*21.)*b;
+    return c;
 }
 float2 readMask(int n,float2 uv){
     float2 m=0.;
@@ -283,12 +324,12 @@ float4 pixel(Varying i) : SV_Target {
         [branch]if(count>0)animate(uv,t,opacity,chroma,light);
         if(kind==0){
             p=(uv-.5)*float2(aspect,1.);
-            [branch]if(style==0) col.rgb=sky(uv,t);
-            else if(style==1) col.rgb=eclipse(p,t);
-            else if(style==2) col.rgb=satin(p,t);
-            else if(style==3) col.rgb=desert(p,t);
+            [branch]if(style==0) col.rgb=spectrum(p,t);
+            else if(style==1) col.rgb=orbit(p,t);
+            else if(style==2) col.rgb=mercury(p,t);
+            else if(style==3) col.rgb=evening(p,t);
             else if(style==5)col=float4(.65,.9,1.,light.b*.55);
-            else col.rgb=clouds(p,t);
+            else col.rgb=jade(p,t);
             col.rgb+=(hash2(i.position.xy)-.5)*.009;
         }else{
             col=media(uv*crop);

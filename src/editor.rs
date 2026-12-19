@@ -72,6 +72,19 @@ impl Editor {
         ui.set_glsl_active(l.glsl.is_some());
         ui.set_audio_layer(matches!(l.source, Source::Sound(..)));
         ui.set_layer_name(l.name.as_str().into());
+        ui.set_style_title(
+            match self.tab {
+                1 => "Переход между кадрами",
+                2 => "Эффект",
+                _ => match l.source {
+                    Source::Shader => "Тип шейдера",
+                    Source::Particles => "Тип частиц",
+                    Source::Clock(_) => "Формат часов",
+                    _ => "Эффект",
+                },
+            }
+            .into(),
+        );
         ui.set_keys(ModelRc::new(VecModel::from(
             l.keys.iter().map(|p| p.time).collect::<Vec<_>>(),
         )));
@@ -126,7 +139,7 @@ impl Editor {
                         param("direction", "Направление", l.direction, 0., 360., 1., "°"),
                         param("spread", "Разброс", l.spread, 0., 100., 1., "%"),
                     ]);
-                } else if l.effect != 0 || l.motion.passes.is_empty() {
+                } else if l.effect != 0 || matches!(l.source, Source::Shader) {
                     p.push(param(
                         "intensity",
                         "Сила эффекта",
@@ -370,6 +383,7 @@ impl Editor {
                     self.undo.push(std::mem::replace(&mut self.scene, s));
                 }
             }
+            "builtin" => self.add(ui, Layer::shader(0))?,
             "particles" => self.add(ui, Layer::particles(1))?,
             "clock" => self.add(
                 ui,

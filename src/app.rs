@@ -32,7 +32,7 @@ fn haze(t: f32) -> Image {
     }
     Image::from_rgb8(buffer)
 }
-fn settings(p: &Prefs, audio: bool) -> ModelRc<Choice> {
+fn settings(p: &Prefs, tab: i32) -> ModelRc<Choice> {
     let choice = |key: &str, title: &str, desc: &str, selected: i32, options: &[&str]| Choice {
         key: key.into(),
         title: title.into(),
@@ -42,28 +42,28 @@ fn settings(p: &Prefs, audio: bool) -> ModelRc<Choice> {
             options.iter().map(|s| (*s).into()).collect::<Vec<_>>(),
         )),
     };
-    if audio {
+    if tab == 1 {
         let s = &p.sound;
         let modes = &["Без звука", "25 %", "100 %"];
         return ModelRc::new(VecModel::from(vec![
             choice(
                 "sound",
-                "Звук обоев",
-                "Воспроизведение на рабочем столе",
+                "Воспроизведение",
+                "Для установленных обоев",
                 i32::from(s.enabled),
                 &["Выключен", "Включён"],
             ),
             choice(
                 "volume",
                 "Громкость",
-                "Когда все окна закрыты или свёрнуты",
+                "Громкость до применения правил",
                 0,
                 &[],
             ),
             choice(
                 "sound-window",
                 "Открыто окно",
-                "Есть видимое окно, включая EverEngine",
+                "Кроме самого EverEngine",
                 s.window as _,
                 modes,
             ),
@@ -91,18 +91,18 @@ fn settings(p: &Prefs, audio: bool) -> ModelRc<Choice> {
         ]));
     }
     let modes = &["Продолжать", "Пауза", "Выгружать"];
-    ModelRc::new(VecModel::from(vec![
+    let all = [
         choice(
             "fps",
-            "Частота кадров",
-            "Максимум FPS на рабочем столе",
+            "Частота кадров, FPS",
+            "Плавность движения обоев",
             p.fps as _,
             &["15", "24", "30", "45", "60", "90", "120", "144"],
         ),
         choice(
             "quality",
             "Разрешение",
-            "Меньше пикселей — ниже нагрузка на GPU",
+            "100 % сохраняет качество",
             p.quality as _,
             &["100 %", "75 %", "50 %"],
         ),
@@ -123,14 +123,14 @@ fn settings(p: &Prefs, audio: bool) -> ModelRc<Choice> {
         choice(
             "max",
             "Окно развёрнуто",
-            "Окно занимает рабочую область",
+            "Например, браузер на весь экран",
             p.maximized.index(),
             modes,
         ),
         choice(
             "pressure",
             "Нагрузка на GPU",
-            "Авто — пауза, при нехватке VRAM — выгрузка",
+            "Авто освобождает память при перегрузке",
             p.pressure as _,
             &["Выкл.", "Пауза", "Авто", "Выгружать"],
         ),
@@ -141,7 +141,9 @@ fn settings(p: &Prefs, audio: bool) -> ModelRc<Choice> {
             p.battery.index(),
             modes,
         ),
-    ]))
+    ];
+    let rows = if tab == 0 { &all[..3] } else { &all[3..] };
+    ModelRc::new(VecModel::from(rows.to_vec()))
 }
 fn load() -> Result<Library> {
     let path = data().join("library.json");
@@ -152,12 +154,29 @@ fn load() -> Result<Library> {
         fs::metadata(&path)?.len() <= 64 << 20,
         "Библиотека слишком большая"
     );
-    let lib: Library = serde_json::from_slice(&fs::read(path)?)?;
+    let mut lib: Library = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(
         lib.scenes.len() >= SHADERS.len() && lib.selected < lib.scenes.len(),
         "Некорректная библиотека"
     );
-    for s in lib.scenes.iter().chain(lib.active.iter()) {
+    if lib.edition == 0 {
+        for i in 0..SHADERS.len() {
+            if lib.scenes[i].name == ["Северное сияние", "Затмение", "Шёлк", "Дюны", "Туман"][i]
+            {
+                if lib.active.as_ref() == Some(&lib.scenes[i]) {
+                    lib.active = Some(Scene::preset(i));
+                }
+                lib.scenes[i] = Scene::preset(i);
+            }
+        }
+        lib.edition = 1;
+    }
+    for s in lib
+        .scenes
+        .iter()
+        .chain(lib.active.iter())
+        .chain(lib.originals.values())
+    {
         s.validate()?;
     }
     Ok(lib)
@@ -189,6 +208,7 @@ pub struct App {
     sender: Sender<Job>,
     error: bool,
     save_volume: Option<Instant>,
+    save_scene: Option<Instant>,
 }
 impl App {
     pub fn new(ui: &Engine, stats: bool) -> Result<Self> {
@@ -204,7 +224,10 @@ impl App {
                 Library::default()
             }
         };
-        let editor = Editor::new(lib.scenes[lib.selected].clone());
+        let mut editor = Editor::new(lib.scenes[lib.selected].clone());
+        if let Some(i) = lib.selected_layer {
+            editor.current = i.min(editor.scene.layers.len() - 1);
+        }
         let thumbs = vec![Image::default(); lib.scenes.len()];
         let (sender, jobs) = mpsc::channel();
         let now = Instant::now();
@@ -232,6 +255,7 @@ impl App {
             sender,
             error: false,
             save_volume: None,
+            save_scene: None,
         };
         a.editor.bind(ui);
         a.refresh(ui);
@@ -296,6 +320,7 @@ impl App {
                 index: i as i32,
                 image: self.thumbs[i].clone(),
                 active: self.lib.active.as_ref() == Some(s),
+                modified: self.lib.originals.contains_key(&i),
             })
             .collect::<Vec<_>>();
         ui.set_tiles(ModelRc::new(VecModel::from(cards)));
@@ -308,31 +333,23 @@ impl App {
         ui.set_scene_name(s.name.as_str().into());
         ui.set_applied(self.lib.active.as_ref() == Some(s));
         ui.set_running(self.lib.active.is_some());
-        ui.set_running_name(
-            self.lib
-                .active
-                .as_ref()
-                .map_or("", |s| s.name.as_str())
-                .into(),
+        ui.set_subtitle(s.kind().into());
+        ui.set_edited(
+            self.lib.originals.contains_key(&self.lib.selected) || self.save_scene.is_some(),
         );
-        ui.set_subtitle(
-            format!(
-                "{}   ·   до {} FPS{}",
-                s.kind(),
-                self.lib.prefs.hz(),
-                if s.layers.iter().any(|l| l.glsl.is_some() && !l.glsl_enabled) {
-                    "   ·   GLSL отключён"
-                } else if s.imported {
-                    "   ·   частичная совместимость"
-                } else {
-                    ""
-                }
-            )
-            .into(),
-        );
+        if self.lib.active.is_none() {
+            ui.set_audio_status("Сначала установите обои из библиотеки".into());
+        }
+        let sound = &self.lib.prefs.sound;
+        ui.set_audio_preset(match (sound.window, sound.maximized, sound.fullscreen) {
+            (0, 0, 0) => 0,
+            (2, 2, 0) => 1,
+            (2, 2, 2) => 2,
+            _ => -1,
+        });
         ui.set_volume(self.lib.prefs.sound.volume.min(100) as i32);
         ui.set_sound_on(self.lib.prefs.sound.enabled);
-        ui.set_settings(settings(&self.lib.prefs, ui.get_sound_tab()));
+        ui.set_settings(settings(&self.lib.prefs, ui.get_settings_tab()));
         self.tiles(ui);
     }
     pub fn notice(&mut self, ui: &Engine, msg: &str) {
@@ -340,9 +357,11 @@ impl App {
         self.deadline = Instant::now() + Duration::from_secs(6);
     }
     fn pick(&mut self, ui: &Engine, i: usize) -> Result<()> {
+        self.autosave(ui)?;
         ensure!(i < self.lib.scenes.len(), "Сцена недоступна");
         if i != self.lib.selected {
             self.lib.selected = i;
+            self.lib.selected_layer = None;
             self.editor = Editor::new(self.lib.scenes[i].clone());
             self.editor.bind(ui);
         }
@@ -367,7 +386,15 @@ impl App {
         }
         self.visible = visible;
         if visible {
-            for (scene, img) in self.lib.scenes.iter().zip(&self.thumbs).skip(SHADERS.len()) {
+            for (scene, img) in self
+                .lib
+                .scenes
+                .iter()
+                .zip(&self.thumbs)
+                .enumerate()
+                .filter(|(i, _)| *i >= SHADERS.len() || self.lib.originals.contains_key(i))
+                .map(|(_, v)| v)
+            {
                 if img.size().width == 0 {
                     self.posters.request(scene);
                 }
@@ -383,6 +410,9 @@ impl App {
             true,
         );
         if !visible {
+            if let Err(e) = self.flush_all(ui) {
+                self.notice(ui, &e.to_string());
+            }
             ui.set_frame(Image::default());
             self.last = None;
         }
@@ -406,7 +436,7 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        self.notice(ui, "Открываю файлы…");
+        ui.set_message("".into());
         let sender = self.sender.clone();
         thread::spawn(move || {
             let mut list = vec![];
@@ -477,6 +507,7 @@ impl App {
                     self.editor.add(ui, l)?;
                 }
             }
+            self.schedule_scene(ui);
             ui.set_page(1);
             self.preview(ui, None, true);
         } else {
@@ -508,40 +539,84 @@ impl App {
         }
         Ok(())
     }
-    fn save(&mut self, ui: &Engine) -> Result<()> {
-        self.editor.scene.validate()?;
-        ensure!(
-            !self.editor.scene.name.trim().is_empty(),
-            "Дайте сцене название"
-        );
-        let i = self.lib.selected;
-        let s = self.editor.scene.clone();
-        if i < SHADERS.len()
-            || self.lib.scenes[i].imported
-            || self.lib.scenes[i]
-                .layers
-                .iter()
-                .any(|l| matches!(l.source, Source::File(_) | Source::Tex(..)))
-                && self.lib.scenes[i].layers.len() == 1
-        {
-            self.lib.scenes.push(s.clone());
-            self.thumbs.push(ui.get_frame());
-            self.lib.selected = self.thumbs.len() - 1;
-        } else {
-            self.lib.scenes[i] = s.clone();
-            self.thumbs[i] = ui.get_frame();
+    fn schedule_scene(&mut self, ui: &Engine) {
+        self.save_scene = Some(Instant::now() + Duration::from_millis(450));
+        ui.set_saving(true);
+        ui.set_edited(true);
+    }
+    fn autosave(&mut self, ui: &Engine) -> Result<()> {
+        if self.save_scene.is_none() {
+            return Ok(());
         }
-        ui.set_scroll_goal(0.);
-        if let Some(b) = &self.last {
-            thumbnail(&s, b);
+        self.editor.scene.validate()?;
+        let i = self.lib.selected;
+        if self.editor.scene.name.trim().is_empty() {
+            self.editor.scene.name = self.lib.scenes[i].name.clone();
+            ui.set_input(self.editor.scene.name.as_str().into());
+        }
+        let s = &self.editor.scene;
+        if s != &self.lib.scenes[i] {
+            self.lib
+                .originals
+                .entry(i)
+                .or_insert_with(|| self.lib.scenes[i].clone());
+            if self.lib.originals.get(&i) == Some(s) {
+                self.lib.originals.remove(&i);
+            }
+            self.lib.scenes[i] = s.clone();
+            if let Some(b) = &self.last {
+                if let Some(img) = image::RgbaImage::from_raw(PREVIEW_W, PREVIEW_H, b.clone()) {
+                    let small = image::imageops::thumbnail(&img, 288, 162);
+                    self.thumbs[i] = image(&small, 288, 162);
+                }
+                thumbnail(s, b);
+            }
+        }
+        self.lib.selected_layer = Some(self.editor.current);
+        self.persist()?;
+        self.save_scene = None;
+        ui.set_saving(false);
+        self.refresh(ui);
+        Ok(())
+    }
+    pub fn flush_all(&mut self, ui: &Engine) -> Result<()> {
+        self.flush_drag(ui);
+        self.autosave(ui)?;
+        self.flush_volume()
+    }
+    fn restore(&mut self, ui: &Engine, i: usize) -> Result<()> {
+        self.autosave(ui)?;
+        let Some(original) = self.lib.originals.remove(&i) else {
+            return Ok(());
+        };
+        let active = self.lib.active.as_ref() == Some(&self.lib.scenes[i]);
+        self.lib.scenes[i] = original.clone();
+        if active {
+            self.lib.active = Some(original.clone());
+            self.play(ui);
+        }
+        self.thumbs[i] = Image::default();
+        self.posters.request(&original);
+        if i == self.lib.selected {
+            self.editor = Editor::new(original);
+            self.lib.selected_layer = None;
+            self.editor.bind(ui);
+            ui.set_seconds(0.);
+            self.preview(ui, Some(0.), true);
         }
         self.refresh(ui);
         self.persist()?;
-        self.notice(ui, "Сцена сохранена в библиотеке");
+        self.notice(ui, "Восстановлены исходные обои");
         Ok(())
     }
     pub fn cmd(&mut self, ui: &Engine, k: &str, i: i32) -> Result<()> {
         self.flush_drag(ui);
+        if matches!(
+            k,
+            "pick" | "page" | "apply" | "remove" | "restore" | "export" | "copy"
+        ) {
+            self.autosave(ui)?;
+        }
         if k == "layer" {
             self.flash = Some(Instant::now());
             ui.set_flash(1.);
@@ -566,15 +641,42 @@ impl App {
             }
             "pick" => self.pick(ui, idx)?,
 
-            "remove" if self.lib.selected >= 5 => {
-                let j = self.lib.selected;
-                self.lib.scenes.remove(j);
-                self.thumbs.remove(j);
-                self.lib.selected = usize::MAX;
-                self.pick(ui, j - 1)?;
+            "remove" if idx >= SHADERS.len() && idx < self.lib.scenes.len() => {
+                let current = self.lib.selected;
+                self.lib.scenes.remove(idx);
+                self.thumbs.remove(idx);
+                self.lib.originals = std::mem::take(&mut self.lib.originals)
+                    .into_iter()
+                    .filter(|(i, _)| *i != idx)
+                    .map(|(i, s)| (if i > idx { i - 1 } else { i }, s))
+                    .collect();
+                if current == idx {
+                    self.lib.selected = usize::MAX;
+                    self.pick(ui, idx.min(self.lib.scenes.len() - 1))?;
+                } else {
+                    if current > idx {
+                        self.lib.selected -= 1;
+                    }
+                    self.refresh(ui);
+                    self.persist()?;
+                }
                 self.notice(ui, "Убрано из библиотеки. Исходные файлы сохранены.");
             }
-            "folder" | "import" | "media" => {
+            "restore" => self.restore(ui, idx)?,
+            "copy" => {
+                let mut copy = self.editor.scene.clone();
+                copy.name.push_str(" · Копия");
+                self.lib.scenes.push(copy.clone());
+                self.thumbs.push(self.thumbs[self.lib.selected].clone());
+                self.lib.selected = self.thumbs.len() - 1;
+                self.lib.selected_layer = None;
+                self.editor = Editor::new(copy);
+                self.editor.bind(ui);
+                self.refresh(ui);
+                self.persist()?;
+                self.notice(ui, "Копия добавлена в библиотеку");
+            }
+            "folder" | "import" | "media" | "music" => {
                 let dialog = rfd::FileDialog::new().set_title("Добавить в EverEngine");
                 let paths = if k == "folder" {
                     dialog.pick_folder().into_iter().collect()
@@ -584,12 +686,14 @@ impl App {
                     } else {
                         dialog
                     };
-                    dialog
-                        .add_filter("Обои", package::FORMATS)
-                        .pick_files()
-                        .unwrap_or_default()
+                    let dialog = if k == "music" {
+                        dialog.add_filter("Музыка", package::AUDIO)
+                    } else {
+                        dialog.add_filter("Обои", package::FORMATS)
+                    };
+                    dialog.pick_files().unwrap_or_default()
                 };
-                self.import(ui, paths, k == "media");
+                self.import(ui, paths, matches!(k, "media" | "music"));
             }
             "preview" => {
                 ui.set_playing(!ui.get_playing());
@@ -602,7 +706,7 @@ impl App {
                 );
                 self.lib.active = Some(self.scene(ui).clone());
                 ui.set_paused(false);
-                ui.set_state("Загрузка".into());
+                ui.set_audio_status("".into());
                 self.play(ui);
                 self.refresh(ui);
                 self.persist()?;
@@ -623,7 +727,7 @@ impl App {
                     self.play(ui);
                 }
             }
-            "save" => self.save(ui)?,
+
             "export" => {
                 ensure!(
                     !self.error && !ui.get_busy(),
@@ -649,13 +753,21 @@ impl App {
                 }
             }
             "settings-tab" => {
-                ui.set_sound_tab(i == 1);
+                ui.set_settings_tab(i);
+                ui.set_advanced_sound(false);
                 self.refresh(ui);
             }
-            "sound" | "mute" | "sound-window" | "sound-max" | "sound-full" | "sound-battery" => {
+            "sound-preset" | "sound" | "mute" | "sound-window" | "sound-max" | "sound-full"
+            | "sound-battery" => {
                 let sound = &mut self.lib.prefs.sound;
                 let v = i.clamp(0, 2) as u8;
                 match k {
+                    "sound-preset" => {
+                        sound.enabled = true;
+                        sound.window = if v == 0 { 0 } else { 2 };
+                        sound.maximized = sound.window;
+                        sound.fullscreen = if v == 2 { 2 } else { 0 };
+                    }
                     "mute" => sound.enabled = !sound.enabled,
                     "sound" => sound.enabled = v == 1,
                     "sound-window" => sound.window = v,
@@ -677,12 +789,15 @@ impl App {
                     "full" => p.fullscreen = Behavior::at(i),
                     "max" => p.maximized = Behavior::at(i),
                     "battery" => p.battery = Behavior::at(i),
-                    _ if ui.get_sound_tab() => p.sound = Sound::default(),
+                    _ if ui.get_settings_tab() == 1 => p.sound = Sound::default(),
+                    _ if ui.get_settings_tab() == 0 => {
+                        let d = Prefs::default();
+                        (p.fps, p.quality, p.fit) = (d.fps, d.quality, d.fit);
+                    }
                     _ => {
-                        *p = Prefs {
-                            sound: p.sound.clone(),
-                            ..Prefs::default()
-                        }
+                        let d = Prefs::default();
+                        (p.fullscreen, p.maximized, p.pressure, p.battery) =
+                            (d.fullscreen, d.maximized, d.pressure, d.battery);
                     }
                 }
                 self.refresh(ui);
@@ -701,6 +816,9 @@ impl App {
             },
             _ => {
                 if self.editor.cmd(ui, k, i)? || k == "layer" {
+                    if !matches!(k, "layer" | "next-key") {
+                        self.schedule_scene(ui);
+                    }
                     self.preview(
                         ui,
                         if matches!(k, "next-key" | "undo" | "redo") {
@@ -730,6 +848,7 @@ impl App {
             self.editor.seek(ui, v);
         } else {
             self.editor.change(ui, k, v);
+            self.schedule_scene(ui);
         }
         self.preview(ui, (k == "seek").then_some(v), false);
     }
@@ -739,10 +858,12 @@ impl App {
     fn flush_drag(&mut self, ui: &Engine) {
         if let Some((x, y)) = self.drag_pending.take() {
             self.editor.drag(ui, x, y);
+            self.schedule_scene(ui);
             self.preview(ui, None, false);
         }
     }
-    pub fn rename(&mut self, s: &str) {
+    pub fn rename(&mut self, ui: &Engine, s: &str) {
+        self.schedule_scene(ui);
         self.editor.scene.name = s.chars().take(100).collect();
     }
     pub fn flush_volume(&mut self) -> Result<()> {
@@ -752,6 +873,15 @@ impl App {
         Ok(())
     }
     pub fn tick(&mut self, ui: &Engine) {
+        if self.visible && ui.get_page() < 2 {
+            *self.preview.pointer.lock().unwrap() = [ui.get_mouse_x(), ui.get_mouse_y()];
+        }
+        if self.save_scene.is_some_and(|t| Instant::now() >= t)
+            && let Err(e) = self.autosave(ui)
+        {
+            self.save_scene = Some(Instant::now() + Duration::from_secs(5));
+            self.notice(ui, &e.to_string());
+        }
         if let Some(start) = self.flash {
             let t = start.elapsed().as_secs_f32();
             ui.set_flash((1. - t).max(0.).powi(2));
@@ -821,7 +951,7 @@ impl App {
                         self.notice(ui, "Предпросмотр остановлен из-за нагрузки на GPU");
                     }
                 }
-                Report::Thumb(i, p) => {
+                Report::Thumb(i, p) if !self.lib.originals.contains_key(&i) => {
                     self.thumbs[i] = image(&p, 288, 162);
                     self.tiles(ui);
                 }
@@ -830,9 +960,9 @@ impl App {
         }
         while let Ok(report) = self.desktop.events.try_recv() {
             match report {
-                Report::State(s) => ui.set_state(s.into()),
+                Report::Audio(s) if self.lib.active.is_some() => ui.set_audio_status(s.into()),
                 Report::Error(e) => {
-                    ui.set_state("Ошибка".into());
+                    ui.set_audio_status("Не удалось воспроизвести обои".into());
                     self.notice(ui, &e);
                 }
                 _ => {}

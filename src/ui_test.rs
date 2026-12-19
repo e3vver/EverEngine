@@ -89,6 +89,18 @@ fn ui_snapshots() -> anyhow::Result<()> {
     app.change(&ui, "amount", 325.);
     app.change(&ui, "speed", 0.55);
     snap("editor", &mut app)?;
+    snap("autosaved", &mut app)?;
+    let saved: crate::model::Library =
+        serde_json::from_slice(&std::fs::read(crate::model::data().join("library.json"))?)?;
+    assert_eq!(saved.scenes[1].layers.len(), 3);
+    assert_eq!(saved.scenes[1].layers[2].amount, 325.);
+    assert_eq!(saved.originals[&1], crate::model::Scene::preset(1));
+    ui.set_menu_kind(-2);
+    ui.set_popup(-2);
+    ui.set_pop_x(440.);
+    ui.set_pop_y(350.);
+    snap("add-layer", &mut app)?;
+    ui.set_popup(-1);
     app.cmd(&ui, "layer", 2)?;
     snap("highlight", &mut app)?;
     assert!(ui.get_flash() > 0.);
@@ -107,13 +119,24 @@ fn ui_snapshots() -> anyhow::Result<()> {
     app.cmd(&ui, "undo", 0)?;
     app.cmd(&ui, "page", 2)?;
     snap("settings", &mut app)?;
+    app.cmd(&ui, "fps", 6)?;
+    app.cmd(&ui, "settings-tab", 2)?;
+    app.cmd(&ui, "reset", 0)?;
+    assert_eq!(app.lib.prefs.fps, 6);
+    snap("power", &mut app)?;
     app.cmd(&ui, "settings-tab", 1)?;
     assert!(!ui.get_sound_on());
     app.cmd(&ui, "sound", 1)?;
     app.change(&ui, "volume", 42.);
     app.cmd(&ui, "sound-window", 1)?;
     assert_eq!(app.lib.prefs.sound.level(true, false, false, false), 0.105);
+    ui.set_advanced_sound(true);
+    snap("sound-rules", &mut app)?;
+    ui.set_advanced_sound(false);
+    app.cmd(&ui, "sound-preset", 1)?;
     snap("sound", &mut app)?;
+    assert_eq!(app.lib.prefs.sound.level(true, true, false, false), 0.42);
+    assert_eq!(app.lib.prefs.sound.level(true, true, true, false), 0.);
     let saved: crate::model::Library =
         serde_json::from_slice(&std::fs::read(crate::model::data().join("library.json"))?)?;
     assert_eq!(saved.prefs.sound, app.lib.prefs.sound);
@@ -123,6 +146,15 @@ fn ui_snapshots() -> anyhow::Result<()> {
     win.set_size(PhysicalSize::new(910, 618));
     app.cmd(&ui, "page", 1)?;
     snap("small", &mut app)?;
+    app.cmd(&ui, "tab", 1)?;
+    snap("animate", &mut app)?;
+    ui.set_wide(true);
+    snap("expanded", &mut app)?;
+    ui.set_wide(false);
+    app.cmd(&ui, "restore", 1)?;
+    assert_eq!(app.lib.scenes[1], crate::model::Scene::preset(1));
+    assert!(!app.lib.originals.contains_key(&1));
+    app.cmd(&ui, "dismiss", 0)?;
     use slint::winit_030::winit::event::WindowEvent::*;
     app.cmd(&ui, "page", 0)?;
     let dir = tempfile::tempdir()?;
@@ -178,6 +210,33 @@ fn ui_snapshots() -> anyhow::Result<()> {
             }
         }
     }
+    app.cmd(&ui, "pick", 6)?;
+    app.cmd(&ui, "page", 1)?;
+    app.change(&ui, "zoom", 125.);
+    app.rename(&ui, "Автосохранение");
+    app.cmd(&ui, "page", 0)?;
+    wheel(0., -525.);
+    snap("menu-base", &mut app)?;
+    let point = slint::LogicalPosition::new(380., 315.);
+    let button = slint::platform::PointerEventButton::Right;
+    ui.window()
+        .dispatch_event(platform::WindowEvent::PointerPressed {
+            position: point,
+            button,
+        });
+    ui.window()
+        .dispatch_event(platform::WindowEvent::PointerReleased {
+            position: point,
+            button,
+        });
+    snap("menu", &mut app)?;
+    assert_eq!(ui.get_popup(), 5);
+    ui.set_popup(-1);
+    app.cmd(&ui, "remove", 5)?;
+    assert_eq!(app.lib.selected, 5);
+    assert!(dir.path().join("a.png").exists());
+    app.cmd(&ui, "dismiss", 0)?;
+    snap("after-menu", &mut app)?;
     let tiles = ui.get_tiles();
     let many: Vec<_> = (0..101)
         .map(|i| {
@@ -197,5 +256,13 @@ fn ui_snapshots() -> anyhow::Result<()> {
     assert_eq!(ui.get_scroll_pos(), 0.);
     app.visibility(&ui, false);
     ui.hide()?;
+    let other = Engine::new()?;
+    let mut again = App::new(&other, false)?;
+    assert_eq!(again.lib.scenes[5].name, "Автосохранение");
+    assert_eq!(again.lib.scenes[5].layers[0].zoom, 125.);
+    again.cmd(&other, "restore", 5)?;
+    assert_eq!(again.lib.scenes[5].layers[0].zoom, 100.);
+    assert_eq!(again.lib.scenes[5].name, "b");
+
     Ok(())
 }

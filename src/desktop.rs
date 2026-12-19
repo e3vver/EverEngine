@@ -174,6 +174,11 @@ unsafe extern "system" fn visible_app(hwnd: HWND, param: LPARAM) -> BOOL {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return true.into();
         }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            return true.into();
+        }
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
             return true.into();

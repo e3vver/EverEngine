@@ -33,8 +33,8 @@ def scene(layer):
     return {"name": "Measure", "duration": 12, "aspect": 16/9, "layers": [layer]}
 
 
-aurora = scene({"source": "Shader", "style": 0})
-aurora["layers"].append({"source": "Particles", "style": 0, "amount": 350,
+spectrum = scene({"source": "Shader", "style": 0})
+spectrum["layers"].append({"source": "Particles", "style": 0, "amount": 350,
                          "alpha": 76, "speed": 0.11, "size": 2})
 video = scene({"source": {"File": str(args.movie.resolve())}})
 
@@ -43,7 +43,7 @@ def measure(name, active, package=None):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / "EverEngine"
         folder.mkdir()
-        state = {"scenes": [aurora]*5, "active": active,
+        state = {"scenes": [spectrum]*5, "active": active,
                  "prefs": {"fps": fps, "fullscreen": "Continue", "battery": "Continue"}}
         (folder / "library.json").write_text(json.dumps(state), encoding="utf-8")
         env = dict(os.environ, LOCALAPPDATA=tmp)
@@ -94,7 +94,7 @@ def measure(name, active, package=None):
             p.wait(timeout=10)
 
 
-for mode, content in [("Idle", None), ("Aurora", aurora), ("Video", video)]:
+for mode, content in [("Idle", None), ("Spectrum", spectrum), ("Video", video)]:
     if mode == "Idle" and args.skip_idle:
         continue
     if mode == "Video" or not (args.video_only or args.freeze_test):

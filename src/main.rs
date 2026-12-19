@@ -71,7 +71,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let s = state.clone();
-    ui.on_rename(move |v| s.borrow_mut().rename(&v));
+    let weak = ui.as_weak();
+    ui.on_rename(move |v| {
+        if let Some(u) = weak.upgrade() {
+            s.borrow_mut().rename(&u, &v)
+        }
+    });
     let weak = ui.as_weak();
     let s = state.clone();
     ui.window().on_close_requested(move || {
@@ -193,7 +198,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     slint::run_event_loop_until_quit()?;
     timer.stop();
-    let _ = state.borrow_mut().flush_volume();
+    let _ = state.borrow_mut().flush_all(&ui);
     video::QUIT.store(true, Ordering::Relaxed);
     state.borrow_mut().desktop.stop();
     state.borrow_mut().preview.stop();

@@ -376,6 +376,7 @@ impl Renderer {
                     && a.visible == b.visible
                     && a.glsl == b.glsl
                     && a.glsl_enabled == b.glsl_enabled
+                    && a.style == b.style
                     && a.speed == b.speed
                     && a.motion == b.motion
                     && a.effect == b.effect
@@ -420,10 +421,12 @@ impl Renderer {
             let mut slots = Default::default();
             let slots_ref: &mut [Option<ID3D11ShaderResourceView>; 8] = &mut slots;
             if l.visible {
-                self.interactive |= (l.glsl_enabled
-                    && l.glsl
-                        .as_ref()
-                        .is_some_and(|s| s.contains("Mouse") || s.contains("mouse")))
+                self.interactive |= (matches!(l.source, Source::Shader)
+                    && matches!(l.style, 0 | 2))
+                    || (l.glsl_enabled
+                        && l.glsl
+                            .as_ref()
+                            .is_some_and(|s| s.contains("Mouse") || s.contains("mouse")))
                     || l.motion.parallax != [0.; 2]
                     || l.motion.passes.iter().any(|e| e.kind == 6)
                     || l.motion.emitter.as_ref().is_some_and(|e| e.follow);
@@ -548,6 +551,30 @@ impl Renderer {
             self.ctx.Flush();
             if let Ok(device) = self.device.cast::<IDXGIDevice3>() {
                 device.Trim();
+            }
+        }
+    }
+    pub fn audio_available(&self) -> Option<bool> {
+        let mut found = false;
+        for (tex, layer) in self.textures.iter().zip(&self.scene.layers) {
+            if matches!(layer.source, Source::Sound(..))
+                || tex
+                    .as_ref()
+                    .and_then(|t| t.movie.as_ref())
+                    .is_some_and(Decoder::has_audio)
+            {
+                if layer.visible && layer.volume > 0 {
+                    return Some(true);
+                }
+                found = true;
+            }
+        }
+        found.then_some(false)
+    }
+    pub fn hover(&mut self, pos: [f32; 2]) {
+        if self.interactive && self.swap.is_none() {
+            for (v, t) in self.cursor.iter_mut().zip(pos) {
+                *v += (t - *v) * 0.25;
             }
         }
     }

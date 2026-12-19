@@ -34,6 +34,7 @@ pub struct Request {
 }
 pub enum Report {
     Error(String),
+    Audio(String),
     State(String),
     Thumb(usize, Vec<u8>),
 }
@@ -43,6 +44,7 @@ pub const PREVIEW_H: u32 = 450;
 pub struct Worker {
     send: Sender<Request>,
     join: Option<JoinHandle<()>>,
+    pub pointer: Arc<Mutex<[f32; 2]>>,
     pub frame: Arc<Mutex<Option<Frame>>>,
     pub events: Receiver<Report>,
 }
@@ -52,13 +54,16 @@ impl Worker {
         let (tx, events) = mpsc::channel();
         let frame = Arc::new(Mutex::new(None));
         let out = frame.clone();
+        let pointer = Arc::new(Mutex::new([0.; 2]));
+        let cursor = pointer.clone();
         let join = thread::spawn(move || {
-            if let Err(e) = run(preview, stats, recv, &tx, out) {
+            if let Err(e) = run(preview, stats, recv, &tx, out, cursor) {
                 let _ = tx.send(Report::Error(format!("{e:#}")));
             }
         });
         Self {
             send,
+            pointer,
             join: Some(join),
             frame,
             events,
@@ -172,6 +177,7 @@ fn run(
     rx: Receiver<Request>,
     tx: &Sender<Report>,
     out: Arc<Mutex<Option<Frame>>>,
+    cursor: Arc<Mutex<[f32; 2]>>,
 ) -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
@@ -185,6 +191,7 @@ fn run(
     let mut mode = Behavior::Continue;
     let mut volume = 0.;
     let mut status = String::new();
+    let mut audio = String::new();
     let mut metrics = if stats && !preview {
         Some(std::fs::File::create(data().join("frames.csv"))?)
     } else {
@@ -245,6 +252,7 @@ fn run(
         let Some(scene) = &req.scene else {
             watch = None;
             status.clear();
+            audio.clear();
             continue;
         };
         if preview && !presets {
@@ -355,6 +363,9 @@ fn run(
                     p.first = true;
                 }
             }
+            if preview {
+                p.r.hover(*cursor.lock().unwrap());
+            }
             if !preview && p.shown {
                 p.r.volume(volume)?;
             }
@@ -385,6 +396,29 @@ fn run(
             let _ = tx.send(Report::Error(format!("{e:#}")));
             req.scene = None;
             continue;
+        }
+        if !preview {
+            let sound = &req.prefs.sound;
+            let info = if mode != Behavior::Continue {
+                "Обои на паузе или выгружены"
+            } else if !sound.enabled {
+                "Звук выключен"
+            } else if sound.volume == 0 {
+                "Общая громкость на нуле"
+            } else {
+                match player.as_ref().and_then(|p| p.r.audio_available()) {
+                    None => "Нет аудиодорожки. Добавьте музыку в редакторе",
+                    Some(false) => "В редакторе отключён звук слоя",
+                    Some(true) if volume == 0. => {
+                        "Сейчас звук отключён правилом для окон или батареи"
+                    }
+                    Some(true) => "Звук обоев включён",
+                }
+            };
+            if audio != info || changed {
+                audio = info.into();
+                let _ = tx.send(Report::Audio(audio.clone()));
+            }
         }
         let label = match mode {
             Behavior::Pause if pressure == Behavior::Pause => "Пауза · GPU",

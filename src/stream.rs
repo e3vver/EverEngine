@@ -55,6 +55,12 @@ impl Decoder {
             Self::Standard(m) => m.update(out),
         }
     }
+    pub fn has_audio(&self) -> bool {
+        match self {
+            Self::Direct(s) => s.audio_path.is_some(),
+            Self::Standard(m) => m.has_audio(),
+        }
+    }
     pub fn volume(&mut self, gain: f32) -> Result<()> {
         match self {
             Self::Direct(s) => {
@@ -69,11 +75,14 @@ impl Decoder {
                 let position = s.time();
                 if let Some(a) = &mut s.audio {
                     a.volume(gain)?;
-                    if gain > 0. && !s.audible {
+                    if gain > 0. && !s.audible && a.has_audio() {
                         a.seek(position as f32);
+                        s.audible = true;
                     }
                 }
-                s.audible = gain > 0.;
+                if gain == 0. {
+                    s.audible = false;
+                }
                 Ok(())
             }
             Self::Standard(m) => m.volume(gain),
@@ -314,4 +323,81 @@ impl Stream {
         }
         Ok(true)
     }
+}
+
+#[test]
+#[ignore = "requires FFmpeg and Media Foundation"]
+fn mp4_sound() -> Result<()> {
+    use std::{os::windows::process::CommandExt, process::Command, thread, time::Duration};
+    use windows::Win32::{Graphics::Direct3D::*, System::Com::*};
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("silent.mp4");
+    let status = Command::new("ffmpeg.exe")
+        .creation_flags(0x08000000)
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=stereo",
+            "-t",
+            "3",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&path)
+        .status()?;
+    ensure!(status.success(), "No audio fixture");
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        let mut dev = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            Default::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            None,
+        )?;
+        let device = dev.unwrap();
+        let _ = device
+            .GetImmediateContext()?
+            .cast::<ID3D11Multithread>()?
+            .SetMultithreadProtected(true);
+        let (mut decoder, _, _) = Decoder::open(&device, &path, [640, 360], 0.)?;
+        let running = |m: &Decoder| match m {
+            Decoder::Direct(s) => s.audio.as_ref().is_some_and(Movie::audio_playing),
+            Decoder::Standard(m) => m.audio_playing(),
+        };
+        assert!(decoder.has_audio());
+        for gain in [0.4, 0., 0.22] {
+            for _ in 0..120 {
+                decoder.volume(gain)?;
+                if running(&decoder) == (gain > 0.) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(running(&decoder), gain > 0.);
+        }
+        println!(
+            "AAC play / mute / resume on DXVA = {}",
+            matches!(decoder, Decoder::Direct(_))
+        );
+        drop(decoder);
+        MFShutdown()?;
+        CoUninitialize();
+    }
+    Ok(())
 }
