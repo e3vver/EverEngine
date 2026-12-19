@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod app;
+mod cleanup;
 mod desktop;
 mod editor;
 mod model;
@@ -10,6 +11,7 @@ mod pressure;
 mod render;
 mod runtime;
 mod shop;
+mod startup;
 mod store;
 mod stream;
 #[cfg(test)]
@@ -37,7 +39,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let signal = unsafe {
         let signal = CreateEventW(None, false, false, w!("Local\\EverEngine.Main.1"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            SetEvent(signal)?;
+            if !std::env::args_os().any(|a| a == "--tray") {
+                SetEvent(signal)?;
+            }
             CloseHandle(signal)?;
             return Ok(());
         }

@@ -81,7 +81,7 @@ impl Decoder {
                 let position = s.time();
                 if let Some(a) = &mut s.audio {
                     a.volume(gain)?;
-                    if gain > 0. && !s.audible && a.has_audio() {
+                    if gain > 0. && !s.audible && a.audio_playing() {
                         a.seek(position as f32);
                         s.audible = true;
                     }
@@ -172,10 +172,11 @@ impl Stream {
             attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
             let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)?;
             let native = reader.GetNativeMediaType(VIDEO, 0)?;
-            ensure!(
-                native.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_H264,
-                "Codec"
-            );
+            let subtype = native.GetGUID(&MF_MT_SUBTYPE)?;
+            let hevc = subtype == MFVideoFormat_HEVC
+                && native.GetUINT32(&MF_MT_MPEG2_PROFILE).is_ok_and(|v| v == 1)
+                && !matches!(native.GetUINT32(&MF_MT_TRANSFER_FUNCTION), Ok(15 | 16));
+            ensure!(subtype == MFVideoFormat_H264 || hevc, "Codec");
             ensure!(
                 native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0) == 0,
                 "Rotation"
@@ -337,7 +338,7 @@ fn mp4_sound() -> Result<()> {
     use std::{os::windows::process::CommandExt, process::Command, thread, time::Duration};
     use windows::Win32::{Graphics::Direct3D::*, System::Com::*};
     let temp = tempfile::tempdir()?;
-    let path = temp.path().join("audio.mp4");
+    let path = temp.path().join("Музыка № 1.mp4");
     let metering = std::env::var_os("EVERENGINE_TEST_METER").is_some();
     let status = Command::new("ffmpeg.exe")
         .creation_flags(0x08000000)
@@ -366,6 +367,8 @@ fn mp4_sound() -> Result<()> {
         .arg(&path)
         .status()?;
     ensure!(status.success(), "No audio fixture");
+    let real = std::env::var_os("EVERENGINE_TEST_AAC");
+    let path = real.as_ref().map(std::path::PathBuf::from).unwrap_or(path);
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
@@ -390,6 +393,7 @@ fn mp4_sound() -> Result<()> {
         let running = Decoder::audio_playing;
         assert!(decoder.has_audio());
         for gain in [0.4, 0., 0.22] {
+            let gain = if real.is_some() { gain * 0.0001 } else { gain };
             for _ in 0..120 {
                 decoder.volume(gain)?;
                 if running(&decoder) == (gain > 0.) {

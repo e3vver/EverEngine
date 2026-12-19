@@ -28,7 +28,6 @@ pub struct Request {
     pub scene: Option<Scene>,
     pub prefs: Prefs,
     pub paused: bool,
-    pub listen: bool,
     pub revision: u64,
     pub seek: Option<f32>,
     pub focus: Option<(usize, Instant)>,
@@ -84,6 +83,7 @@ struct Com;
 impl Drop for Com {
     fn drop(&mut self) {
         unsafe {
+            crate::render::trim_device(true);
             let _ = MFShutdown();
             CoUninitialize();
         }
@@ -212,6 +212,7 @@ fn run(
     let mut resume = None;
     let mut pressure = Behavior::Continue;
     while !QUIT.load(Ordering::Relaxed) {
+        crate::render::trim_device(mode == Behavior::Unload);
         if !preview {
             desktop::pump();
         }
@@ -274,11 +275,7 @@ fn run(
                     } else {
                         Behavior::Continue
                     },
-                    if req.listen && !req.paused {
-                        req.prefs.sound.volume.min(100) as f32 / 100.
-                    } else {
-                        0.
-                    },
+                    0.,
                 )
             } else {
                 desktop::behavior(&req.prefs, req.paused)
@@ -371,7 +368,7 @@ fn run(
             if preview {
                 p.r.hover(*cursor.lock().unwrap());
             }
-            if preview || p.shown {
+            if !preview && p.shown {
                 p.r.volume(volume)?;
             }
             if Instant::now() >= due {
@@ -402,11 +399,11 @@ fn run(
             req.scene = None;
             continue;
         }
-        if !preview || req.listen {
+        if !preview {
             let sound = &req.prefs.sound;
             let info = if mode != Behavior::Continue {
                 "Обои на паузе или выгружены"
-            } else if !sound.enabled && !preview {
+            } else if !sound.enabled {
                 "Звук выключен"
             } else if sound.volume == 0 {
                 "Общая громкость на нуле"

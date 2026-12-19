@@ -358,6 +358,7 @@ impl Sound {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Prefs {
+    pub startup: bool,
     pub fps: usize,
     pub fullscreen: Behavior,
     pub maximized: Behavior,
@@ -370,6 +371,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            startup: true,
             fps: 2,
             fullscreen: Behavior::Pause,
             maximized: Behavior::Continue,

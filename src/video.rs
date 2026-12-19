@@ -49,9 +49,23 @@ impl Drop for Movie {
         }
     }
 }
+fn set_file(engine: &IMFMediaEngine, path: &Path) -> Result<()> {
+    let name = windows::core::HSTRING::from(path.as_os_str());
+    unsafe {
+        let stream = MFCreateFile(
+            MF_ACCESSMODE_READ,
+            MF_OPENMODE_FAIL_IF_NOT_EXIST,
+            MF_FILEFLAGS_NONE,
+            &name,
+        )?;
+        engine
+            .cast::<IMFMediaEngineEx>()?
+            .SetSourceFromByteStream(&stream, &BSTR::from(path.to_string_lossy().as_ref()))?;
+    }
+    Ok(())
+}
 impl Movie {
     pub fn soundtrack(path: &Path) -> Result<Self> {
-        let url = url::Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Путь к звуку"))?;
         unsafe {
             let mut attrs = None;
             MFCreateAttributes(&mut attrs, 1)?;
@@ -71,7 +85,7 @@ impl Movie {
             movie.engine.SetMuted(true)?;
             movie.engine.SetVolume(0.)?;
             movie.engine.SetLoop(true)?;
-            movie.engine.SetSource(&BSTR::from(url.as_str()))?;
+            set_file(&movie.engine, path)?;
             Ok(movie)
         }
     }
@@ -133,9 +147,7 @@ impl Movie {
             engine.SetMuted(true)?;
             engine.SetVolume(0.)?;
             engine.SetLoop(true)?;
-            let url = url::Url::from_file_path(path)
-                .map_err(|_| anyhow::anyhow!("Неверный путь к файлу"))?;
-            engine.SetSource(&BSTR::from(url.as_str()))?;
+            set_file(engine, path)?;
             engine.Play()?;
             let start = Instant::now();
             loop {
@@ -197,7 +209,8 @@ impl Movie {
     }
     pub fn volume(&mut self, level: f32) -> Result<()> {
         let v = level.clamp(0., 1.);
-        if self.gain == v && (v == 0. || !unsafe { self.engine.GetMuted().as_bool() }) {
+        let restart = self.w == 0 && v > 0. && unsafe { self.engine.IsPaused().as_bool() };
+        if !restart && self.gain == v && (v == 0. || !unsafe { self.engine.GetMuted().as_bool() }) {
             return Ok(());
         }
         unsafe {

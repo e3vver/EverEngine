@@ -248,7 +248,9 @@ fn ui_snapshots() -> anyhow::Result<()> {
     snap("menu", &mut app)?;
     assert_eq!(ui.get_popup(), 5);
     ui.set_popup(-1);
+    app.lib.active = Some(app.lib.scenes[5].clone());
     app.cmd(&ui, "remove", 5)?;
+    assert!(app.lib.active.is_none());
     assert_eq!(app.lib.selected, 5);
     assert!(dir.path().join("a.png").exists());
     app.cmd(&ui, "dismiss", 0)?;
@@ -280,34 +282,11 @@ fn ui_snapshots() -> anyhow::Result<()> {
     assert_eq!(again.lib.scenes[5].layers[0].zoom, 100.);
     assert_eq!(again.lib.scenes[5].name, "b");
     again.visibility(&other, true);
-    if let Some(path) = std::env::var_os("EVERENGINE_TEST_AAC") {
-        again.cmd(&other, "page", 0)?;
-        again.files(&other, &DroppedFile(path.into()));
-        let start = Instant::now();
-        while !other.get_can_listen() || other.get_busy() {
-            platform::update_timers_and_animations();
-            again.tick(&other);
-            anyhow::ensure!(start.elapsed().as_secs() < 10, "MP4 not ready");
-            thread::sleep(Duration::from_millis(15));
-        }
-        again.change(&other, "volume", 30.);
-        again.cmd(&other, "listen", 0)?;
-        while other.get_preview_audio() != "Аудиодорожка воспроизводится"
-            || start.elapsed().as_secs_f32() < 2.5
-        {
-            platform::update_timers_and_animations();
-            again.tick(&other);
-            anyhow::ensure!(
-                start.elapsed().as_secs() < 10,
-                "{}",
-                other.get_preview_audio()
-            );
-            thread::sleep(Duration::from_millis(15));
-        }
-        println!("Preview AAC: {}", other.get_preview_audio());
-        again.cmd(&other, "page", 2)?;
-        assert!(!other.get_listen());
-    }
+    assert!(again.lib.prefs.startup);
+    again.cmd(&other, "startup", 0)?;
+    let saved: crate::model::Library =
+        serde_json::from_slice(&std::fs::read(crate::model::data().join("library.json"))?)?;
+    assert!(!saved.prefs.startup);
     if std::env::var_os("EVERENGINE_STORE_TEST").is_some() {
         other.set_page(4);
         let live = std::env::var_os("EVERENGINE_VS_TEST").is_some();

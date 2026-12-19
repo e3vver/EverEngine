@@ -93,6 +93,13 @@ fn settings(p: &Prefs, tab: i32) -> ModelRc<Choice> {
     let modes = &["Продолжать", "Пауза", "Выгружать"];
     let all = [
         choice(
+            "startup",
+            "Запуск с Windows",
+            "В трее, без открытия окна",
+            i32::from(p.startup),
+            &["Выключен", "Включён"],
+        ),
+        choice(
             "fps",
             "Частота кадров, FPS",
             "Плавность движения обоев",
@@ -142,7 +149,7 @@ fn settings(p: &Prefs, tab: i32) -> ModelRc<Choice> {
             modes,
         ),
     ];
-    let rows = if tab == 0 { &all[..3] } else { &all[3..] };
+    let rows = if tab == 0 { &all[..4] } else { &all[4..] };
     ModelRc::new(VecModel::from(rows.to_vec()))
 }
 fn load() -> Result<Library> {
@@ -206,6 +213,7 @@ enum Job {
     Done,
 }
 pub struct App {
+    retired: Vec<(Instant, Scene, Option<Scene>)>,
     pub lib: Library,
     shop: crate::shop::Shop,
     pending_install: Option<u64>,
@@ -255,6 +263,7 @@ impl App {
         ui.set_haze(haze(0.));
         ui.set_playing(true);
         let a = Self {
+            retired: Vec::new(),
             covered: false,
             shop: Default::default(),
             pending_install: None,
@@ -282,6 +291,9 @@ impl App {
         };
         a.editor.bind(ui);
         a.refresh(ui);
+        if let Err(e) = crate::startup::sync(a.lib.prefs.startup) {
+            ui.set_message(e.to_string().into());
+        }
         a.play(ui);
         Ok(a)
     }
@@ -299,10 +311,7 @@ impl App {
         }
     }
     fn play(&self, ui: &Engine) {
-        let mut prefs = self.lib.prefs.clone();
-        if ui.get_listen() {
-            prefs.sound.enabled = false;
-        }
+        let prefs = self.lib.prefs.clone();
         self.desktop.push(Request {
             scene: self.lib.active.clone(),
             prefs,
@@ -312,10 +321,7 @@ impl App {
     }
     fn preview(&mut self, ui: &Engine, seek: Option<f32>, reload: bool) {
         self.revision += 1;
-        if ui.get_listen() && (!self.visible || ui.get_page() != 0 || ui.get_covered() || reload) {
-            ui.set_listen(false);
-            self.play(ui);
-        }
+
         if !self.visible || ui.get_page() > 1 || ui.get_covered() {
             self.preview.push(Request::default());
             ui.set_busy(false);
@@ -332,7 +338,7 @@ impl App {
             scene: Some(s),
             prefs: self.lib.prefs.clone(),
             paused: !ui.get_playing(),
-            listen: ui.get_listen(),
+
             revision: self.revision,
             focus: self
                 .flash
@@ -362,11 +368,6 @@ impl App {
     }
     fn refresh(&self, ui: &Engine) {
         let s = &self.lib.scenes[self.lib.selected];
-        ui.set_can_listen(
-            s.layers
-                .iter()
-                .any(|l| l.has_video || matches!(l.source, Source::Sound(..))),
-        );
         ui.set_scene_name(s.name.as_str().into());
         ui.set_applied(self.lib.active.as_ref() == Some(s));
         ui.set_running(self.lib.active.is_some());
@@ -666,15 +667,16 @@ impl App {
         }
         let idx = i.max(0) as usize;
         match k {
-            "listen" => {
-                ensure!(
-                    ui.get_volume() > 0,
-                    "Увеличьте громкость в настройках звука"
-                );
-                ui.set_preview_audio("".into());
-                ui.set_listen(!ui.get_listen());
-                self.play(ui);
-                self.preview(ui, None, false);
+            "startup" => {
+                let old = self.lib.prefs.startup;
+                crate::startup::sync(i == 1)?;
+                self.lib.prefs.startup = i == 1;
+                if let Err(e) = self.persist() {
+                    self.lib.prefs.startup = old;
+                    let _ = crate::startup::sync(old);
+                    return Err(e);
+                }
+                self.refresh(ui);
             }
             "show" => self.show(ui)?,
             "dismiss" => ui.set_message("".into()),
@@ -703,7 +705,18 @@ impl App {
 
             "remove" if idx >= SHADERS.len() && idx < self.lib.scenes.len() => {
                 let current = self.lib.selected;
-                self.lib.scenes.remove(idx);
+                let removed = self.lib.scenes.remove(idx);
+                let original = self.lib.originals.remove(&idx);
+                if self
+                    .lib
+                    .active
+                    .as_ref()
+                    .is_some_and(|s| s == &removed || Some(s) == original.as_ref())
+                {
+                    self.lib.active = None;
+                    ui.set_paused(false);
+                    self.play(ui);
+                }
                 self.thumbs.remove(idx);
                 self.lib.originals = std::mem::take(&mut self.lib.originals)
                     .into_iter()
@@ -720,7 +733,8 @@ impl App {
                     self.refresh(ui);
                     self.persist()?;
                 }
-                self.notice(ui, "Убрано из библиотеки. Исходные файлы сохранены.");
+                self.retired.push((Instant::now(), removed, original));
+                self.notice(ui, "Обои удалены из библиотеки");
             }
             "restore" => self.restore(ui, idx)?,
             "copy" => {
@@ -933,6 +947,13 @@ impl App {
         Ok(())
     }
     pub fn tick(&mut self, ui: &Engine) {
+        self.retired.retain(|(when, removed, original)| {
+            if when.elapsed() < Duration::from_millis(650) {
+                return true;
+            }
+            crate::cleanup::release(&self.lib, removed, original.as_ref());
+            false
+        });
         if self.visible && ui.get_page() < 2 {
             *self.preview.pointer.lock().unwrap() = [ui.get_mouse_x(), ui.get_mouse_y()];
         }
@@ -1017,12 +1038,7 @@ impl App {
         }
         while let Ok(report) = self.preview.events.try_recv() {
             match report {
-                Report::Audio(s) if ui.get_listen() => ui.set_preview_audio(s.into()),
                 Report::Error(e) => {
-                    if ui.get_listen() {
-                        ui.set_listen(false);
-                        self.play(ui);
-                    }
                     ui.set_busy(false);
                     self.error = true;
                     ui.set_frame(Image::default());

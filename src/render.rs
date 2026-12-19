@@ -156,12 +156,28 @@ impl Texture {
         }
     }
 }
+thread_local! {
+    static SPARE: std::cell::RefCell<Option<(Instant,ID3D11Device)>>=const{std::cell::RefCell::new(None)};
+}
+pub fn trim_device(force: bool) {
+    SPARE.with_borrow_mut(|slot| {
+        if force
+            || slot
+                .as_ref()
+                .is_some_and(|(t, _)| t.elapsed().as_secs() >= 2)
+        {
+            *slot = None;
+        }
+    });
+}
 impl Drop for Renderer {
     fn drop(&mut self) {
         self.textures.clear();
+        self.audio.clear();
         unsafe {
             self.ctx.ClearState();
             self.ctx.Flush();
+            SPARE.with_borrow_mut(|slot| *slot = Some((Instant::now(), self.device.clone())));
         }
     }
 }
@@ -223,7 +239,18 @@ impl Renderer {
             };
             let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
             let levels = [D3D_FEATURE_LEVEL_11_0];
-            if hwnd.is_some() {
+            trim_device(false);
+            if let Some((_, dev)) = SPARE.take()
+                && dev.GetDeviceRemovedReason().is_ok()
+            {
+                if hwnd.is_some() {
+                    let dxgi: IDXGIDevice = dev.cast()?;
+                    let factory: IDXGIFactory = dxgi.GetAdapter()?.GetParent()?;
+                    factory.CreateSwapChain(&dev, &desc, &mut swap).ok()?;
+                }
+                ctx = Some(dev.GetImmediateContext()?);
+                device = Some(dev);
+            } else if hwnd.is_some() {
                 D3D11CreateDeviceAndSwapChain(
                     None,
                     D3D_DRIVER_TYPE_HARDWARE,
