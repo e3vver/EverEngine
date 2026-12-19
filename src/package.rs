@@ -150,6 +150,7 @@ pub enum Asset {
         format: u32,
         bytes: Vec<u8>,
         crop: [f32; 2],
+        frames: Vec<[f32; 7]>,
     },
     Movie(PathBuf),
 }
@@ -172,7 +173,40 @@ fn bitmap(bytes: &[u8]) -> Result<Asset> {
         format: 0,
         bytes: img.into_rgba8().into_raw(),
         crop: [1.; 2],
+        frames: vec![],
     })
+}
+fn sheet(bytes: &[u8], w: u32, h: u32) -> Option<Vec<[f32; 7]>> {
+    let pos = bytes.windows(9).rposition(|b| b == b"TEXS0003\0")?;
+    let mut r = Cursor::new(&bytes[pos + 9..]);
+    let n = num(&mut r).ok()?;
+    if !(1..=4096).contains(&n) {
+        return None;
+    }
+    num(&mut r).ok()?;
+    num(&mut r).ok()?;
+    let mut frames = Vec::with_capacity(n as usize);
+    let mut end = 0.;
+    for _ in 0..n {
+        if num(&mut r).ok()? != 0 {
+            return None;
+        }
+        let mut frame = [0.; 7];
+        for v in &mut frame {
+            *v = f32::from_bits(num(&mut r).ok()?);
+            if !v.is_finite() {
+                return None;
+            }
+        }
+        end += frame[0].clamp(0.001, 600.);
+        frame[0] = end;
+        for i in [1, 3, 5] {
+            frame[i] /= w as f32;
+            frame[i + 1] /= h as f32;
+        }
+        frames.push(frame);
+    }
+    Some(frames)
 }
 fn tex(path: &Path, name: &str, bytes: &[u8]) -> Result<Asset> {
     let mut r = Cursor::new(bytes);
@@ -246,6 +280,11 @@ fn tex(path: &Path, name: &str, bytes: &[u8]) -> Result<Asset> {
         height: h,
         format,
         bytes: b.to_vec(),
+        frames: if flags & 4 != 0 {
+            sheet(bytes, w, h).unwrap_or_default()
+        } else {
+            vec![]
+        },
         crop: [
             (vw as f32 / w as f32).min(1.),
             (vh as f32 / h as f32).min(1.),
@@ -264,6 +303,7 @@ pub fn asset(source: &Source) -> Result<Asset> {
                     format: 0,
                     bytes: img.into_raw(),
                     crop: [1.; 2],
+                    frames: vec![],
                 });
             }
             bitmap(&fs::read(p)?)
@@ -273,6 +313,61 @@ pub fn asset(source: &Source) -> Result<Asset> {
         _ => bail!("Слой не содержит файл"),
     }
 }
+pub fn upgrade_effects(lib: &mut crate::model::Library) {
+    let mut cache = std::collections::HashMap::new();
+    for scene in lib
+        .scenes
+        .iter_mut()
+        .chain(lib.originals.values_mut())
+        .chain(lib.active.iter_mut())
+    {
+        if !scene.imported {
+            continue;
+        }
+        let Some(file) = scene.layers.iter().find_map(|l| match &l.source {
+            Source::Tex(p, _) => Some(p.clone()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let Some(fresh) = cache
+            .entry(file.clone())
+            .or_insert_with(|| from_pkg(&file, None).ok())
+            .as_ref()
+        else {
+            continue;
+        };
+        let mut available: Vec<_> = fresh.layers.iter().collect();
+        for layer in &mut scene.layers {
+            let Some(i) = available
+                .iter()
+                .position(|new| new.name == layer.name && new.source == layer.source)
+            else {
+                continue;
+            };
+            let new = available.remove(i);
+            if let Some(e) = &new.motion.emitter
+                && layer.motion.emitter.is_some()
+            {
+                if layer.size == 128. && new.size > 128. {
+                    layer.size = new.size;
+                }
+                layer.motion.emitter = Some(e.clone());
+            }
+            let mut passes = new.motion.passes.clone();
+            let mut prior = layer.motion.passes.clone();
+            for pass in &mut passes {
+                if let Some(i) = prior
+                    .iter()
+                    .position(|old| old.kind == pass.kind && old.mask == pass.mask)
+                {
+                    pass.gain = prior.remove(i).gain;
+                }
+            }
+            layer.motion.passes = passes;
+        }
+    }
+}
 fn from_pkg(path: &Path, title: Option<&str>) -> Result<Scene> {
     let mut pkg = Package::open(path)?;
     if pkg.entries.contains_key("everengine.json") {
@@ -280,6 +375,20 @@ fn from_pkg(path: &Path, title: Option<&str>) -> Result<Scene> {
         scene.validate()?;
         for layer in &mut scene.layers {
             layer.glsl_enabled = false;
+            if let Some((file, key)) = layer
+                .motion
+                .emitter
+                .as_mut()
+                .and_then(|e| e.material.texture.as_mut())
+            {
+                ensure!(
+                    safe(key)
+                        && key.ends_with(".tex")
+                        && pkg.entries.contains_key(&key.to_lowercase()),
+                    "Нет текстуры частиц"
+                );
+                *file = path.to_owned();
+            }
             match &mut layer.source {
                 Source::File(_) | Source::Sound(_, None) => bail!("Внешний путь в пакете"),
                 Source::Sound(p, Some(key)) => {
@@ -309,7 +418,7 @@ fn from_pkg(path: &Path, title: Option<&str>) -> Result<Scene> {
     let w = canvas["width"].as_f64().unwrap_or(1920.) as f32;
     let h = canvas["height"].as_f64().unwrap_or(1080.) as f32;
     ensure!(w > 0. && h > 0., "Пустая сцена");
-    let mut layers = vec![];
+    let mut layers: Vec<Layer> = vec![];
     let objects = sc["objects"]
         .as_array()
         .context("Нет объектов в scene.json")?;
@@ -340,6 +449,23 @@ fn from_pkg(path: &Path, title: Option<&str>) -> Result<Scene> {
                     volume: (number(&o["volume"], 1.) * 100.).clamp(0., 100.) as u8,
                     ..Layer::default()
                 });
+            }
+            continue;
+        }
+        if o["image"] == "models/util/fullscreenlayer.json"
+            && value(&o["visible"]).as_bool() != Some(false)
+            && o["effects"].as_array().is_some_and(|a| {
+                a.iter().any(|e| {
+                    e["file"]
+                        .as_str()
+                        .is_some_and(|n| n.ends_with("/ascii_art_converter/effect.json"))
+                })
+            })
+        {
+            for prev in &mut layers {
+                if matches!(prev.source, Source::Tex(..)) {
+                    prev.motion.effects(o, |k| has_mask(&pkg, k));
+                }
             }
             continue;
         }
@@ -452,7 +578,36 @@ fn from_pkg(path: &Path, title: Option<&str>) -> Result<Scene> {
         layer.motion.parallax = vector(&o["parallaxDepth"], [0.; 2]).map(|v| v * camera);
         if let Some(pt) = o["particle"].as_str() {
             let def = pkg.json(pt).unwrap_or_default();
+            if def["emitter"][0].is_null() {
+                continue;
+            }
             motion::emitter(&mut layer, o, &def, [w, h], [sx, sy]);
+            let mat = def["material"]
+                .as_str()
+                .and_then(|key| pkg.json(key).ok())
+                .unwrap_or_default();
+            let pass = &mat["passes"][0];
+            let tex = pass["textures"][0].as_str().unwrap_or_default();
+            let key = format!("materials/{tex}.tex");
+            let m = &mut layer.motion.emitter.as_mut().unwrap().material;
+            m.additive = pass["blending"] == "additive";
+            m.brightness = number(
+                &pass["constantshadervalues"]["ui_editor_properties_overbright"],
+                1.,
+            )
+            .clamp(0., 20.);
+            if pkg.entries.contains_key(&key.to_lowercase()) {
+                m.texture = Some((path.to_owned(), key));
+            }
+            m.shape = if tex.contains("light_shafts") || pt.contains("light_shafts") {
+                1
+            } else if tex.contains("chromaticdot") || pt.contains("snowflat") {
+                2
+            } else if tex.ends_with("/halo") {
+                3
+            } else {
+                0
+            };
         }
         if !matches!(layer.source, Source::Tex(..)) {
             layer.motion.passes.retain(|p| p.mask.is_none());
@@ -795,6 +950,17 @@ pub fn export(scene: &Scene, path: &Path, cover: Option<&[u8]>) -> Result<()> {
     for (i, l) in local.layers.iter_mut().enumerate() {
         let base = format!("ever_{i}");
         let key = format!("materials/{base}.tex");
+        if let Some((file, name)) = l
+            .motion
+            .emitter
+            .as_mut()
+            .and_then(|e| e.material.texture.as_mut())
+        {
+            let bytes = Package::open(file)?.read(name, LIMIT)?;
+            *name = format!("materials/{base}_sprite.tex");
+            out.add(name, &[], &mut bytes.as_slice())?;
+            file.clear();
+        }
         match &l.source {
             Source::Sound(..) => {
                 let file = sound_file(&l.source)?;

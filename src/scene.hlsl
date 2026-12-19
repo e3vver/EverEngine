@@ -7,13 +7,16 @@ cbuffer Params : register(b0) {
     float2 crop; float effect; float screenRatio;
     float radius; float heading; float spread; float height;
     float count; float2 cursor; float spawn;
-    PassData passes[8];
+    PassData passes[16];
     float2 life; float minSize; float drag;
     float2 offset; float2 gravity; float4 velocity;
     float2 fade; float2 oscillation;
     float4 colorFrom; float4 colorTo;
+    float4 angular, swing, driftAxis, preset, sprite;
+    float4 detail[80];
+    float4 frameOriginX,frameY;
 };
-Texture2D masks[8]:register(t3);
+Texture2D masks[16]:register(t3);
 Texture2D planeUV:register(t2);
 Texture2D source : register(t0);
 SamplerState linearClamp : register(s0);
@@ -60,22 +63,26 @@ Varying vertex(uint id : SV_VertexID, uint inst : SV_InstanceID) {
         float t=seconds*speed;
         if(spawn>0){
             float lifetime=max(.03,lerp(life.x,life.y,r));
-            float cycle=t/lifetime+hash(key+3.);
+            float cycle=(t+preset.y)/lifetime+(inst+hash(key+3.))/max(1.,sprite.w);
             float u=frac(cycle),age=u*lifetime;
             float k=key+floor(cycle)*123.1;
             float2 launch=float2(hash(k+4.),hash(k+5.));
-            if(spawn==2)launch=.5+.5*sqrt(launch.y)*rotate(float2(1,0),launch.x*6.28318);
+            if(spawn==2)launch=.5+.5*sqrt(lerp(preset.x*preset.x,1.,launch.y))*rotate(float2(1,0),launch.x*6.28318);
             float2 v=lerp(velocity.xy,velocity.zw,float2(hash(k+6.),hash(k+7.)));
             float travel=drag>.0001?(1.-exp(-drag*age))/max(.0001,drag):age;
             float2 pos=offset+(launch-.5)*extent*spread/30.+rotate(v*travel+gravity*age*travel*.5,heading);
-            pos+=sin(float2(0,1.57)+key+age*oscillation.y*6.28318)*oscillation.x;
+            float freq=lerp(swing.z,swing.w,hash(k+11.));
+            float phase=lerp(driftAxis.x,driftAxis.y,hash(k+12.))*6.283185;
+            pos+=driftAxis.zw*lerp(swing.x,swing.y,hash(k+13.))*sin(age*freq+phase);
             float size=radius*lerp(minSize,1.,hash(k+8.));
             float2 shape=(uv*2.-1.)*float2(1./screenRatio,1.)*size/1080.;
+            float turn=lerp(angular.x,angular.y,hash(k+14.))+age*lerp(angular.z,angular.w,hash(k+15.));
+            shape=rotate(shape*float2(screenRatio*(preset.w==2?1.:max(.001,preset.z)),1.),-turn)/float2(screenRatio,1.);
             if(style==1)shape=rotate(shape*float2(.35,2.3),.45);
             if(style==2)shape*=float2(.09,1.);
             pointPos=pos+shape;
-            float opacity=saturate(u/max(.001,fade.x))*saturate((1.-u)/max(.001,fade.y));
-            if(colorTo.w>0)opacity*=.55+.45*sin(age*lerp(colorFrom.w,colorTo.w,r)*6.28318+key);
+            float opacity=smoothstep(0.,max(.001,fade.x),u)*smoothstep(0.,max(.001,fade.y),1.-u)*lerp(sprite.y,sprite.z,hash(k+16.));
+            if(colorTo.w>0)opacity*=saturate(1.-lerp(oscillation.x,oscillation.y,hash(k+17.))*(.5+.5*sin(age*lerp(colorFrom.w,colorTo.w,r)+key)));
             o.variation=float2(opacity,hash(k+9.));
         }else{
         float2 dir=rotate(float2(0,-1),heading);
@@ -230,7 +237,7 @@ float3 jade(float2 p,float t){
 }
 float2 readMask(int n,float2 uv){
     float2 m=0.;
-    [unroll]for(int j=0;j<8;j++){
+    [unroll]for(int j=0;j<16;j++){
         [branch]if(n==j)m=masks[j].SampleLevel(linearClamp,uv,0).rg;
     }
     return m;
@@ -242,6 +249,7 @@ void animate(inout float2 uv,float t,inout float opacity,inout float2 chroma,ino
         int mode=(int)a.x;
         float2 mask=1.;
         [branch] if(a.y>0)mask=readMask(j,at);
+        if(mode>=13)continue;
         if(mode==2){
             float2 motion=(mask*255.-127.)/127.;
             float phase=t*a.w*3.14159;
@@ -291,13 +299,23 @@ void animate(inout float2 uv,float t,inout float opacity,inout float2 chroma,ino
             light+=grit*b.w*b.x*(.03+.25*err)*weight;
             chroma.x+=b.z*.003*weight*b.x;
         }else if(mode==12){
-            float q=atan2(uv.y+.1,1.1-uv.x);
-            float ray=noise(float2(q*40.*b.y,time));
-            light+=float3(.65,.9,1.)*b.x*pow(saturate(ray+b.z*.3),3.)*saturate(1.-uv.y);
+            float4 top=detail[5*j],bottom=detail[5*j+1],startColor=detail[5*j+2],endColor=detail[5*j+3],settings=detail[5*j+4];
+            float heightSpan=(bottom.y+bottom.w-top.y-top.w)*.5;
+            float v=(at.y-(top.y+top.w)*.5)/(abs(heightSpan)<.0001?1.:heightSpan);
+            float2 leftEdge=lerp(top.xy,bottom.zw,v),rightEdge=lerp(top.zw,bottom.xy,v);
+            float2 delta=rightEdge-leftEdge;
+            float u=dot(at-leftEdge,delta)/max(.0001,dot(delta,delta));
+            float beam=u*settings.z/(max(.05,a.z)+max(0.,v)*settings.w);
+            float field=noise(float2(beam*18.*b.y+time*.17,time*.23));
+            field=lerp(field,fbm(float2(beam*52.,time*.3)),saturate(b.z));
+            float falloff=smoothstep(0.,max(.001,settings.x),min(u,1.-u))*smoothstep(0.,max(.001,settings.y),min(v,1.-v));
+            float ray=smoothstep(.15,.4+.58*endColor.a,field)*pow(saturate(1.-v),max(.01,startColor.a));
+            light+=lerp(startColor.rgb,endColor.rgb,saturate(v))*ray*falloff*weight*b.x*.55;
         }
     }
 }
 float4 media(float2 uv){
+    if(frameY.z>0.)uv=frameOriginX.xy+frameOriginX.zw*uv.x+frameY.xy*uv.y;
     float4 color=source.SampleLevel(linearClamp,uv,0);
     if(spawn==0)return color;
     float2 chroma=planeUV.SampleLevel(linearClamp,uv,0).rg - 128./255.;
@@ -327,6 +345,20 @@ float4 pixel(Varying i) : SV_Target {
         if(style==4) a=smoothstep(.08,.5,a);
         if(style==5) {col.rgb=float3(1.,.88,.28);a=pow(a,3.);}
         if(spawn>0)col.rgb=lerp(colorFrom.rgb,colorTo.rgb,i.variation.y);
+        if(spawn>0){
+            if(preset.w==4){
+                float4 sampleColor=source.SampleLevel(linearClamp,uv*crop,0);
+                col.rgb*=sampleColor.rgb;a=sampleColor.a;
+            }else if(preset.w==1){
+                float beam=uv.x+.07*u.y;
+                float rays=.18+.55*noise(float2(beam*18.,3.))+.27*noise(float2(beam*66.,1.));
+                a=rays*rays*smoothstep(0.,.24,uv.y)*(1.-smoothstep(.26,1.,uv.y))*(1.-smoothstep(.1,.94,abs(u.x)))*.34;
+            }else if(preset.w==2){
+                a=(1.-smoothstep(.05,1.,d))*.57;
+                col.rgb*=float3(.88,.96,1.);
+            }else if(preset.w==3){a=exp(-5.*d*d);}
+            col.rgb*=sprite.x;
+        }
         col.a=a*i.variation.x;
     }else{
         if(effect==1)uv+=strength*.016*sin(float2(uv.y*23.,uv.x*17.)+t*1.4);
@@ -341,11 +373,45 @@ float4 pixel(Varying i) : SV_Target {
             else if(style==1) col.rgb=orbit(p,t);
             else if(style==2) col.rgb=mercury(p,t);
             else if(style==3) col.rgb=evening(p,t);
-            else if(style==5)col=float4(.65,.9,1.,light.b*.55);
+            else if(style==5){col=float4(light,1.);light=0.;}
             else col.rgb=jade(p,t);
             col.rgb+=(hash2(i.position.xy)-.5)*.009;
         }else{
             col=media(uv*crop);
+            [loop]for(int j=0;j<(int)count;j++){
+                float4 a=passes[j].a,b=passes[j].b;
+                if(a.x<13)continue;
+                float m=1.;
+                if(a.x==16){
+                    float2 grid=max(1.,floor(float2(screenRatio,1.)*height*b.y*abs(extent)));
+                    float2 cell=uv*grid;
+                    float3 baseColor=media((floor(cell)+.5)/grid*crop).rgb;
+                    float lum=saturate(dot(baseColor,float3(.21,.72,.07)));
+                    float glyph=floor((b.z>0?1.-lum:lum)*(a.z*a.w-1.)+.5);
+                    float2 atlas=(float2(fmod(glyph,a.z),floor(glyph/a.z))+frac(cell))/a.zw;
+                    float ink=readMask(j,atlas).r;
+                    float3 fg=b.w==4?baseColor:detail[5*j+1].rgb;
+                    col.rgb=lerp(col.rgb,lerp(detail[5*j].rgb,fg,ink),saturate(b.x));
+                    continue;
+                }
+                if(a.y>0)m=readMask(j,i.uv).r;
+                if(a.x==13){
+                    float3 c=float3(a.zw,b.y);
+                    col.rgb=lerp(col.rgb,b.z==25?col.rgb*c:c,saturate(m*b.x));
+                }else if(a.x==14){
+                    float2 d=a.zw*4./height;
+                    float3 avg=(media((uv+d)*crop).rgb+media((uv-d)*crop).rgb+media((uv+d*float2(-1,1))*crop).rgb+media((uv+d*float2(1,-1))*crop).rgb)*.25;
+                    col.rgb+=(col.rgb-avg)*b.x*m;
+                }else if(a.x==15){
+                    float2 stepUV=float2(cos(a.z),sin(a.z))*a.w*.0125;
+                    float shine=0.;
+                    [unroll]for(int n=0;n<6;n++){
+                        float3 c=media((uv-stepUV*n)*crop).rgb;
+                        shine+=max(0.,dot(c,float3(.21,.72,.07))-b.y);
+                    }
+                    col.rgb+=detail[5*j+2].rgb*shine*m*b.x/6.;
+                }
+            }
             if(effect==3)chroma.x+=.015*strength*sin(t*2.);
             [branch]if(any(abs(chroma)>.00001)){
                 col.r=media((uv+chroma)*crop).r;

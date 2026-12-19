@@ -42,5 +42,6 @@ pub fn clock(style: usize) -> Asset {
         format: 0,
         bytes,
         crop: [1.; 2],
+        frames: vec![],
     }
 }

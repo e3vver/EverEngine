@@ -134,11 +134,51 @@ impl Editor {
             0 => {
                 if matches!(l.source, Source::Particles) {
                     p.extend([
-                        param("amount", "Количество", l.amount, 1., 3000., 1., ""),
-                        param("size", "Размер", l.size, 1., 60., 0.5, ""),
+                        param("amount", "Количество", l.amount, 0., 10000., 1., ""),
+                        param(
+                            "size",
+                            "Размер",
+                            l.size,
+                            0.,
+                            if l.motion.emitter.is_some() {
+                                if l.motion
+                                    .emitter
+                                    .as_ref()
+                                    .is_some_and(|e| e.material.shape == 1)
+                                {
+                                    4096.
+                                } else {
+                                    128.
+                                }
+                            } else {
+                                60.
+                            },
+                            0.5,
+                            "",
+                        ),
                         param("direction", "Направление", l.direction, 0., 360., 1., "°"),
                         param("spread", "Разброс", l.spread, 0., 100., 1., "%"),
                     ]);
+                    if let Some(e) = &l.motion.emitter {
+                        p.push(param(
+                            "brightness",
+                            "Яркость частиц",
+                            e.material.brightness,
+                            0.,
+                            10.,
+                            0.05,
+                            "×",
+                        ));
+                        p.push(param(
+                            "sway",
+                            "Покачивание",
+                            e.material.amplitude[1],
+                            0.,
+                            150.,
+                            1.,
+                            "",
+                        ));
+                    }
                 } else if l.effect != 0 || matches!(l.source, Source::Shader) {
                     p.push(param(
                         "intensity",
@@ -252,6 +292,17 @@ impl Editor {
                     && let Some(p) = l.motion.passes.get_mut(i)
                 {
                     p.gain = (v * 0.01).clamp(0., 2.);
+                }
+            }
+            "brightness" => {
+                if let Some(e) = &mut l.motion.emitter {
+                    e.material.brightness = v;
+                }
+            }
+            "sway" => {
+                if let Some(e) = &mut l.motion.emitter {
+                    let a = &mut e.material.amplitude;
+                    *a = [v * a[0] / a[1].max(0.001), v];
                 }
             }
             "amount" => l.amount = v,

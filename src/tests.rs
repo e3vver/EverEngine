@@ -16,10 +16,37 @@ fn render_local() -> anyhow::Result<()> {
     if let Some(dir) = std::env::var_os("EVERENGINE_TEST_MEDIA") {
         package::gather(&PathBuf::from(dir), &mut list, 0);
     }
+    if let Some(paths) = std::env::var_os("EVERENGINE_TEST_PACKAGES") {
+        list.extend(std::env::split_paths(&paths));
+    }
     let mut scenes = Library::default().scenes;
     for file in list {
         println!("reading {}", file.display());
-        scenes.push(package::import(&file)?);
+        let scene = package::import(&file)?;
+        if scene.imported && scene.layers.iter().any(|l| l.motion.emitter.is_some()) {
+            let mut old = scene.clone();
+            for l in &mut old.layers {
+                if let Some(e) = &mut l.motion.emitter {
+                    e.material = Default::default();
+                    l.size = l.size.min(128.);
+                }
+                l.motion.passes.clear();
+            }
+            old.layers[0].zoom = 123.;
+            let mut library = Library {
+                scenes: vec![old.clone()],
+                active: Some(old),
+                ..Default::default()
+            };
+            package::upgrade_effects(&mut library);
+            assert_eq!(library.scenes[0].layers[0].zoom, 123.);
+            assert_eq!(library.active.as_ref(), Some(&library.scenes[0]));
+            for (prev, next) in library.scenes[0].layers.iter().zip(&scene.layers) {
+                assert_eq!(prev.motion, next.motion);
+                assert_eq!(prev.size, next.size);
+            }
+        }
+        scenes.push(scene);
     }
     let mut r = Renderer::new(None, 800, 450, &scenes[0])?;
     for (i, s) in scenes.iter().enumerate() {
@@ -42,7 +69,7 @@ fn render_local() -> anyhow::Result<()> {
                     .sum::<u64>();
                 if count == 0 {
                     first = last;
-                    if i < 5 {
+                    if i < 5 || std::env::var_os("EVERENGINE_TEST_PACKAGES").is_some() {
                         image::save_buffer(
                             format!("target/preset{i}.png"),
                             &b,
@@ -299,4 +326,30 @@ fn import_timeline() {
     let mut p = l.key(0.);
     l.motion.apply(2., &mut p);
     assert_eq!((p.x, p.alpha), (0., 100.));
+}
+
+#[test]
+fn pkg_parameters() {
+    let mut motion = crate::motion::Motion::default();
+    motion.effects(&serde_json::json!({"effects":[{"file":"effects/lightshafts/effect.json","passes":[{"constantshadervalues":{"colorend":"0.3 0.9 1","point0":"1.43 -0.02"}},{"constantshadervalues":{"rayspeed":{"value":0.39},"rayfeather":"0.22 0.1"}}]},{"file":"effects/workshop/123/tint/effect.json","passes":[{"constantshadervalues":{"alpha":0.55}}]}]}),|_|true);
+    assert_eq!(motion.passes.len(), 2);
+    let p = &motion.passes[0];
+    assert_eq!(p.args[1], 0.39);
+    assert_eq!(p.extra[0], 1.43);
+    assert_eq!(p.extra[12], 0.3);
+    assert_eq!(p.extra[16], 0.22);
+    assert_eq!(motion.passes[1].args[2], 0.55);
+    let mut layer = Layer::particles(0);
+    crate::motion::emitter(
+        &mut layer,
+        &serde_json::json!({"instanceoverride":{"size":1.18}}),
+        &serde_json::json!({"maxcount":16,"emitter":[{"rate":0.3}],"initializer":[{"name":"lifetimerandom","min":8,"max":20},{"name":"sizerandom","min":350,"max":750},{"name":"rotationrandom","min":-0.4,"max":-0.3}],"operator":[{"name":"oscillateposition","mask":"1 0.5 0","frequencymin":0.8,"frequencymax":1.0}]}),
+        [3840., 2160.],
+        [11.27; 2],
+    );
+    assert!(layer.size > 2400.);
+    assert_eq!(layer.amount, 4.);
+    let e = layer.motion.emitter.unwrap();
+    assert_eq!(e.material.rotation, [-0.4, -0.3]);
+    assert_eq!(e.material.frequency, [0.8, 1.]);
 }

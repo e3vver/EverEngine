@@ -256,7 +256,7 @@ impl Scene {
                     && l.volume <= 100
                     && l.effect < EFFECTS.len()
                     && l.keys.len() <= 256
-                    && l.motion.passes.len() <= 8
+                    && l.motion.passes.len() <= 16
                     && l.motion.tracks.len() <= 6
                     && l.motion.passes.iter().all(|p| p
                         .mask
@@ -269,7 +269,7 @@ impl Scene {
             );
             ensure!(
                 (0.0..=10000.).contains(&l.amount)
-                    && (0.0..=128.).contains(&l.size)
+                    && (0.0..=4096.).contains(&l.size)
                     && l.width.abs() < 100.
                     && l.height.abs() < 100.,
                 "Выход за лимиты рендера"
@@ -420,7 +420,7 @@ impl Default for Library {
             prefs: Prefs::default(),
             originals: Default::default(),
             selected_layer: None,
-            edition: 0,
+            edition: 3,
         }
     }
 }

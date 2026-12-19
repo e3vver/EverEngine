@@ -197,6 +197,10 @@ fn load() -> Result<Library> {
         }
         lib.edition = 2;
     }
+    if lib.edition < 3 {
+        crate::package::upgrade_effects(&mut lib);
+        lib.edition = 3;
+    }
     for s in lib
         .scenes
         .iter()

@@ -44,6 +44,8 @@ pub struct Pass {
     pub kind: u8,
     pub mask: Option<String>,
     pub args: [f32; 6],
+    #[serde(default)]
+    pub extra: [f32; 20],
     #[serde(default = "unity")]
     pub gain: f32,
 }
@@ -65,6 +67,10 @@ impl Pass {
             10 => "Хроматика",
             11 => "VHS",
             12 => "Лучи",
+            13 => "Тонирование",
+            14 => "Локальный контраст",
+            15 => "Свечение",
+            16 => "Символы ASCII",
             _ => "Эффект",
         }
     }
@@ -75,13 +81,20 @@ impl Motion {
             return;
         };
         for e in fx {
-            if self.passes.len() >= 8 || value(&e["visible"]).as_bool() == Some(false) {
+            if self.passes.len() >= 16 || value(&e["visible"]).as_bool() == Some(false) {
                 continue;
             }
-            let Some(name) = e["file"].as_str().and_then(|n| n.split('/').nth(1)) else {
+            let Some(name) = e["file"].as_str().and_then(|n| n.rsplit('/').nth(1)) else {
                 continue;
             };
-            let p = &e["passes"][0];
+            let list = e["passes"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let p = list
+                .iter()
+                .find(|p| value(&p["textures"][1]).is_string())
+                .unwrap_or(&e["passes"][0]);
             let mask = value(&p["textures"][1])
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -89,10 +102,15 @@ impl Motion {
             if mask.as_ref().is_some_and(|s| !exists(s)) {
                 continue;
             }
-            let c = &p["constantshadervalues"];
             let prop = |k: &str| {
-                c.get(k)
-                    .unwrap_or_else(|| &c[format!("ui_editor_properties_{k}")])
+                let key = format!("ui_editor_properties_{k}");
+                list.iter()
+                    .rev()
+                    .find_map(|p| {
+                        let c = &p["constantshadervalues"];
+                        c.get(k).or_else(|| c.get(&key))
+                    })
+                    .unwrap_or(&Value::Null)
             };
             let f = |k: &str, d: f32| number(prop(k), d);
             let xy = |k: &str, d: [f32; 2]| vector(prop(k), d);
@@ -178,6 +196,55 @@ impl Motion {
                         f("artifacts", 1.),
                     ],
                 ),
+                "ascii_art_converter" if mask.is_some() => {
+                    let [x, y] = xy("Font Atlas Grid Dimensions", [15., 2.]);
+                    (
+                        16,
+                        [
+                            x.clamp(1., 128.),
+                            y.clamp(1., 128.),
+                            1.,
+                            f("resolution_scale", 0.2).clamp(0.01, 2.),
+                            f(
+                                "Invert Atlas Order (Flip if you want dark text on bright background)",
+                                0.,
+                            ),
+                            number(&p["combos"]["COLORHANDLING"], 0.),
+                        ],
+                    )
+                }
+                "tint" => {
+                    let [r, g, b] = vector(prop("color"), [1.; 3]);
+                    (
+                        13,
+                        [
+                            r,
+                            g,
+                            f("alpha", 1.),
+                            b,
+                            number(&p["combos"]["BLENDMODE"], 0.),
+                            0.,
+                        ],
+                    )
+                }
+                "localcontrast" => {
+                    let [x, y] = xy("scale", [1.; 2]);
+                    (14, [x, y, strength, 0., 0., 0.])
+                }
+                "shine" => {
+                    let [r, g, b] = vector(prop("color"), [1.; 3]);
+                    (
+                        15,
+                        [
+                            dir,
+                            f("raylength", 0.),
+                            f("rayintensity", 1.),
+                            f("raythreshold", 0.5),
+                            r,
+                            g.max(b),
+                        ],
+                    )
+                }
                 "lightshafts" => (
                     12,
                     [
@@ -186,12 +253,35 @@ impl Motion {
                         f("colorwintensity", 1.),
                         f("noisescale", 1.),
                         f("noiseamount", 0.4),
-                        0.,
+                        f("phase", 0.),
                     ],
                 ),
                 _ => continue,
             };
+            let mut extra = [0.; 20];
+            if kind == 16 {
+                extra[..3].copy_from_slice(&vector(prop("Background Color"), [0.; 3]));
+                extra[4..7].copy_from_slice(&vector(prop("Foregound Color"), [1.; 3]));
+            }
+            if kind == 12 || kind == 15 {
+                for (j, d) in [[0., 0.], [1., 0.], [1., 1.], [0., 1.]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    extra[j * 2..j * 2 + 2].copy_from_slice(&xy(&format!("point{j}"), d));
+                }
+                extra[8..11].copy_from_slice(&vector(
+                    prop(if kind == 12 { "colorastart" } else { "color" }),
+                    [1.; 3],
+                ));
+                extra[11] = f("colorwexponent", 1.);
+                extra[12..15].copy_from_slice(&vector(prop("colorend"), [1.; 3]));
+                extra[15] = f("raysmoothness", 0.5);
+                extra[16..18].copy_from_slice(&xy("rayfeather", [0.1; 2]));
+                extra[18..20].copy_from_slice(&xy("rayscale", [1.; 2]));
+            }
             self.passes.push(Pass {
+                extra,
                 kind,
                 mask,
                 args,
@@ -201,7 +291,10 @@ impl Motion {
     }
     pub fn animated(&self) -> bool {
         self.parallax != [0.; 2]
-            || self.passes.iter().any(|e| !matches!(e.kind, 4 | 9 | 10))
+            || self
+                .passes
+                .iter()
+                .any(|e| !matches!(e.kind, 4 | 9 | 10 | 13 | 14 | 15 | 16))
             || self.tracks.iter().any(|t| !t.paused)
     }
     pub fn tracks(&mut self, o: &Value, w: f32, h: f32) {
@@ -354,6 +447,8 @@ impl Track {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Emitter {
+    #[serde(default)]
+    pub material: Material,
     pub lifetime: [f32; 2],
     pub size_ratio: f32,
     pub follow: bool,
@@ -367,6 +462,25 @@ pub struct Emitter {
     pub pulse: [f32; 2],
     pub color_min: [f32; 3],
     pub color_max: [f32; 3],
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Material {
+    pub texture: Option<(std::path::PathBuf, String)>,
+    pub additive: bool,
+    pub shape: u8,
+    pub rotation: [f32; 2],
+    pub spin: [f32; 2],
+    pub amplitude: [f32; 2],
+    pub frequency: [f32; 2],
+    pub phase: [f32; 2],
+    pub axis: [f32; 2],
+    pub inner: f32,
+    pub start: f32,
+    pub aspect: f32,
+    pub brightness: f32,
+    pub pulse_depth: [f32; 2],
+    pub alpha: [f32; 2],
 }
 pub fn emitter(l: &mut Layer, o: &Value, def: &Value, canvas: [f32; 2], scale: [f32; 2]) {
     let [w, h] = canvas;
@@ -395,12 +509,12 @@ pub fn emitter(l: &mut Layer, o: &Value, def: &Value, canvas: [f32; 2], scale: [
         .clamp(0., 10000.);
     let size = init("sizerandom");
     let max = number(&size["max"], 12.).max(0.01);
-    l.size = (max * opt("size") * sy.abs() * 540. / h).clamp(0., 128.);
+    l.size = (max * opt("size") * sy.abs() * 540. / h).clamp(0., 4096.);
     l.alpha *= opt("alpha");
     l.speed = opt("speed");
     l.direction = 0.;
     l.spread = 30.;
-    l.color = vector(&opts["colorn"], [1.; 3]);
+    l.color = vector(&opts["colorn"], l.color);
     let dist = &spawn["distancemax"];
     let [dx, dy] = vector(dist, [number(dist, w * 0.5), number(dist, h * 0.5)]);
     let [mx, my] = vector(&spawn["directions"], [1.; 2]);
@@ -423,7 +537,28 @@ pub fn emitter(l: &mut Layer, o: &Value, def: &Value, canvas: [f32; 2], scale: [
     let colors = init("colorrandom");
     let rgb = |k: &str| vector(&colors[k], [255.; 3]).map(|n| n / 255.);
     let cp = spawn["controlpoint"].as_u64().unwrap_or(0) as usize;
+    let range = |v: &Value, key: &str, d: f32| {
+        let lo = number(&v[format!("{key}min")], d);
+        [lo, number(&v[format!("{key}max")], lo)]
+    };
+    let [mx, my] = vector(&osc["mask"], [1.; 2]);
+    let material = Material {
+        rotation: range(init("rotationrandom"), "", 0.),
+        spin: range(init("angularvelocityrandom"), "", 0.),
+        amplitude: range(osc, "scale", 0.),
+        frequency: range(osc, "frequency", 1.),
+        phase: range(osc, "phase", 0.),
+        axis: [mx * sx / w, -my * sy / h],
+        inner: (number(&spawn["distancemin"], 0.) / dx.max(0.001)).clamp(0., 1.),
+        start: number(&def["starttime"], 0.).max(0.),
+        aspect: (sx / sy.max(0.001)).abs().min(20.),
+        brightness: 1.,
+        pulse_depth: range(flicker, "scale", 0.5),
+        alpha: range(init("alpharandom"), "", 1.),
+        ..Default::default()
+    };
     l.motion.emitter = Some(Box::new(Emitter {
+        material,
         lifetime,
         size_ratio: number(&size["min"], max * 0.5) / max,
         follow: def["controlpoint"][cp]["flags"] == 1,

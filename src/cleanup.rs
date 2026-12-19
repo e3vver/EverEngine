@@ -8,7 +8,11 @@ use std::{
 fn sources(scene: &Scene) -> impl Iterator<Item = &PathBuf> {
     scene.layers.iter().filter_map(|l| match &l.source {
         Source::File(p) | Source::Tex(p, _) | Source::Sound(p, _) => Some(p),
-        _ => None,
+        _ => l
+            .motion
+            .emitter
+            .as_ref()
+            .and_then(|e| e.material.texture.as_ref().map(|t| &t.0)),
     })
 }
 fn managed(p: &Path) -> bool {

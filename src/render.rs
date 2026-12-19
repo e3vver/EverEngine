@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-const UNIFORMS: usize = 116;
+const UNIFORMS: usize = 528;
 fn pointer() -> [f32; 2] {
     use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
     unsafe {
@@ -42,6 +42,7 @@ struct Texture {
     view: ID3D11ShaderResourceView,
     uv: Option<ID3D11ShaderResourceView>,
     crop: [f32; 2],
+    frames: Vec<[f32; 7]>,
     aspect: f32,
     movie: Option<Decoder>,
     ready: bool,
@@ -79,6 +80,7 @@ impl Texture {
                 format,
                 bytes,
                 crop,
+                ..
             } => {
                 let (fmt, pitch) = match format {
                     4 => (DXGI_FORMAT_BC2_UNORM, w.div_ceil(4) * 16),
@@ -149,6 +151,10 @@ impl Texture {
                 surface,
                 view: view.unwrap(),
                 crop,
+                frames: match asset {
+                    Asset::Pixels { frames, .. } => frames,
+                    _ => vec![],
+                },
                 aspect: w as f32 / h as f32,
                 ready: movie.is_none(),
                 movie,
@@ -187,11 +193,13 @@ pub struct Renderer {
     swap: Option<IDXGISwapChain>,
     target: ID3D11Texture2D,
     stage: Option<ID3D11Texture2D>,
+    normal: ID3D11BlendState,
+    additive: ID3D11BlendState,
     constants: ID3D11Buffer,
     textures: Vec<Option<Texture>>,
     audio: HashMap<usize, Movie>,
     masks: HashMap<(PathBuf, String), Texture>,
-    views: Vec<[Option<ID3D11ShaderResourceView>; 8]>,
+    views: Vec<[Option<ID3D11ShaderResourceView>; 16]>,
     cursor: [f32; 2],
     interactive: bool,
     pub scene: Scene,
@@ -348,7 +356,9 @@ impl Renderer {
             };
             let mut bs = None;
             dev.CreateBlendState(&blend, Some(&mut bs))?;
-            ctx.OMSetBlendState(bs.as_ref(), None, u32::MAX);
+            let mut add = None;
+            blend.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+            dev.CreateBlendState(&blend, Some(&mut add))?;
             let mut constants = None;
             dev.CreateBuffer(
                 &D3D11_BUFFER_DESC {
@@ -367,6 +377,8 @@ impl Renderer {
                 swap,
                 target,
                 stage: None,
+                normal: bs.unwrap(),
+                additive: add.unwrap(),
                 constants: constants.unwrap(),
                 textures: vec![],
                 audio: HashMap::new(),
@@ -446,7 +458,7 @@ impl Renderer {
         for l in &scene.layers {
             let mut tex = None;
             let mut slots = Default::default();
-            let slots_ref: &mut [Option<ID3D11ShaderResourceView>; 8] = &mut slots;
+            let slots_ref: &mut [Option<ID3D11ShaderResourceView>; 16] = &mut slots;
             if l.visible {
                 self.interactive |= (matches!(l.source, Source::Shader)
                     && matches!(l.style, 0 | 2))
@@ -491,6 +503,27 @@ impl Renderer {
                 }
             }
             views.push(slots);
+            if l.visible
+                && let Some((path, key)) = l
+                    .motion
+                    .emitter
+                    .as_ref()
+                    .and_then(|e| e.material.texture.as_ref())
+            {
+                let sprite = Source::Tex(path.clone(), key.clone());
+                tex = package::asset(&sprite)
+                    .ok()
+                    .filter(|a| !matches!(a, Asset::Movie(..)))
+                    .and_then(|a| Texture::new(&self.device, a, [self.w, self.h], 0.).ok());
+                if let Some(t) = &tex {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe {
+                        t.surface.GetDesc(&mut desc);
+                    }
+                    memory += desc.Width as u64 * desc.Height as u64 * 4;
+                    ensure!(memory <= 1024 * 1024 * 1024, "Слишком много текстур частиц");
+                }
+            }
             if l.visible
                 && !matches!(
                     l.source,
@@ -539,7 +572,8 @@ impl Renderer {
                 }
             }
             if l.visible
-                && (l.effect != 0
+                && (tex.as_ref().is_some_and(|t| t.frames.len() > 1)
+                    || l.effect != 0
                     || l.glsl_enabled
                     || !l.keys.is_empty()
                     || l.motion.animated()
@@ -738,6 +772,17 @@ impl Renderer {
                     .and_then(|f| self.shaders.get(f))
                     .unwrap_or(&self.base);
                 self.ctx.PSSetShader(shader, None);
+                let add = l
+                    .motion
+                    .emitter
+                    .as_ref()
+                    .is_some_and(|e| e.material.additive)
+                    || matches!(l.source, Source::Shader) && l.style == 5;
+                self.ctx.OMSetBlendState(
+                    if add { &self.additive } else { &self.normal },
+                    None,
+                    u32::MAX,
+                );
                 let kind = match l.source {
                     Source::Shader => 0.,
                     Source::Particles => 2.,
@@ -761,13 +806,21 @@ impl Renderer {
                     .motion
                     .passes
                     .iter()
-                    .zip(params[28..92].as_chunks_mut::<8>().0)
+                    .zip(params[28..156].as_chunks_mut::<8>().0)
                 {
                     chunk[0] = p.kind as f32;
                     chunk[1] = if p.mask.is_some() { 1. } else { 0. };
                     chunk[2..].copy_from_slice(&p.args);
                     let param = if p.kind == 4 { 2 } else { 4 };
                     chunk[param] *= p.gain;
+                }
+                for (p, slot) in l
+                    .motion
+                    .passes
+                    .iter()
+                    .zip(params[200..520].as_chunks_mut::<20>().0)
+                {
+                    slot.copy_from_slice(&p.extra);
                 }
                 if !l.motion.passes.is_empty() {
                     self.ctx.PSSetShaderResources(3, Some(&self.views[i]));
@@ -778,18 +831,56 @@ impl Renderer {
                         y = py;
                     }
                     params[27] = if e.sphere { 2. } else { 1. };
-                    params[92..94].copy_from_slice(&e.lifetime);
-                    params[94] = e.size_ratio;
-                    params[95] = e.drag;
-                    params[96..98].copy_from_slice(&e.origin);
-                    params[98..100].copy_from_slice(&e.gravity);
-                    params[100..104].copy_from_slice(&e.velocity);
-                    params[104..106].copy_from_slice(&e.fade);
-                    params[106..108].copy_from_slice(&e.oscillate);
-                    params[108..111].copy_from_slice(&e.color_min);
-                    params[111] = e.pulse[0];
-                    params[112..115].copy_from_slice(&e.color_max);
-                    params[115] = e.pulse[1];
+                    params[156..158].copy_from_slice(&e.lifetime);
+                    params[158] = e.size_ratio;
+                    params[159] = e.drag;
+                    params[160..162].copy_from_slice(&e.origin);
+                    params[162..164].copy_from_slice(&e.gravity);
+                    params[164..168].copy_from_slice(&e.velocity);
+                    params[168..170].copy_from_slice(&e.fade);
+                    params[170..172].copy_from_slice(&e.material.pulse_depth);
+                    params[172..175].copy_from_slice(&e.color_min);
+                    params[175] = e.pulse[0];
+                    params[176..179].copy_from_slice(&e.color_max);
+                    params[179] = e.pulse[1];
+                    let m = &e.material;
+                    params[180..200].copy_from_slice(&[
+                        m.rotation[0],
+                        m.rotation[1],
+                        m.spin[0],
+                        m.spin[1],
+                        m.amplitude[0],
+                        m.amplitude[1],
+                        m.frequency[0],
+                        m.frequency[1],
+                        m.phase[0],
+                        m.phase[1],
+                        m.axis[0] * w,
+                        m.axis[1] * h,
+                        m.inner,
+                        m.start,
+                        m.aspect,
+                        if tex.is_some() { 4. } else { m.shape as f32 },
+                        m.brightness,
+                        m.alpha[0],
+                        m.alpha[1],
+                        l.amount,
+                    ]);
+                    for j in [160, 162, 164, 166] {
+                        params[j] *= w * pose.zoom * 0.01;
+                        params[j + 1] *= h * pose.zoom * 0.01;
+                    }
+                }
+                if let Some(t) = tex
+                    && let Some(last) = t.frames.last()
+                {
+                    let time = (seconds * l.speed).rem_euclid(last[0]);
+                    let frame = &t.frames[t
+                        .frames
+                        .partition_point(|f| f[0] <= time)
+                        .min(t.frames.len() - 1)];
+                    params[520..526].copy_from_slice(&frame[1..]);
+                    params[526] = 1.;
                 }
                 let zoom = pose.zoom * 0.01;
                 let crop = tex.as_ref().map_or([1.; 2], |t| t.crop);
@@ -824,7 +915,11 @@ impl Renderer {
                     crop[1],
                     l.effect as f32,
                     aspect,
-                    l.size,
+                    if l.motion.emitter.is_some() {
+                        l.size * h * zoom
+                    } else {
+                        l.size
+                    },
                     l.direction.to_radians(),
                     l.spread,
                     self.h as f32,
@@ -857,7 +952,8 @@ impl Renderer {
             }
             self.ctx.PSSetShaderResources(0, Some(&[None, None, None]));
             if !self.masks.is_empty() {
-                self.ctx.PSSetShaderResources(3, Some(&[const { None }; 8]));
+                self.ctx
+                    .PSSetShaderResources(3, Some(&[const { None }; 16]));
             }
             if let Some(s) = &self.swap {
                 s.Present(0, DXGI_PRESENT(0)).ok()?;
