@@ -13,7 +13,7 @@ use windows::{
     core::w,
 };
 
-fn image(bytes: &[u8], w: u32, h: u32) -> Image {
+pub(crate) fn image(bytes: &[u8], w: u32, h: u32) -> Image {
     Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
         bytes, w, h,
     ))
@@ -63,7 +63,7 @@ fn settings(p: &Prefs, tab: i32) -> ModelRc<Choice> {
             choice(
                 "sound-window",
                 "Открыто окно",
-                "Кроме самого EverEngine",
+                "При фокусе на столе звук возвращается",
                 s.window as _,
                 modes,
             ),
@@ -171,6 +171,25 @@ fn load() -> Result<Library> {
         }
         lib.edition = 1;
     }
+    if lib.edition < 2 {
+        for i in 0..2 {
+            let mut old = Scene::preset(i);
+            let l = &mut old.layers[1];
+            l.visible = true;
+            l.alpha = 76.;
+            l.amount = if i == 0 { 350. } else { 800. };
+            if lib.scenes[i] == old {
+                lib.scenes[i] = Scene::preset(i);
+            }
+            if lib.active.as_ref() == Some(&old) {
+                lib.active = Some(Scene::preset(i));
+            }
+            if lib.originals.get(&i) == Some(&old) {
+                lib.originals.insert(i, Scene::preset(i));
+            }
+        }
+        lib.edition = 2;
+    }
     for s in lib
         .scenes
         .iter()
@@ -188,6 +207,8 @@ enum Job {
 }
 pub struct App {
     pub lib: Library,
+    shop: crate::shop::Shop,
+    pending_install: Option<u64>,
     editor: Editor,
     covered: bool,
     flash: Option<Instant>,
@@ -235,6 +256,8 @@ impl App {
         ui.set_playing(true);
         let a = Self {
             covered: false,
+            shop: Default::default(),
+            pending_install: None,
             flash: None,
             drag_pending: None,
             lib,
@@ -276,15 +299,23 @@ impl App {
         }
     }
     fn play(&self, ui: &Engine) {
+        let mut prefs = self.lib.prefs.clone();
+        if ui.get_listen() {
+            prefs.sound.enabled = false;
+        }
         self.desktop.push(Request {
             scene: self.lib.active.clone(),
-            prefs: self.lib.prefs.clone(),
+            prefs,
             paused: ui.get_paused(),
             ..Default::default()
         });
     }
     fn preview(&mut self, ui: &Engine, seek: Option<f32>, reload: bool) {
         self.revision += 1;
+        if ui.get_listen() && (!self.visible || ui.get_page() != 0 || ui.get_covered() || reload) {
+            ui.set_listen(false);
+            self.play(ui);
+        }
         if !self.visible || ui.get_page() > 1 || ui.get_covered() {
             self.preview.push(Request::default());
             ui.set_busy(false);
@@ -301,6 +332,7 @@ impl App {
             scene: Some(s),
             prefs: self.lib.prefs.clone(),
             paused: !ui.get_playing(),
+            listen: ui.get_listen(),
             revision: self.revision,
             focus: self
                 .flash
@@ -330,6 +362,11 @@ impl App {
     }
     fn refresh(&self, ui: &Engine) {
         let s = &self.lib.scenes[self.lib.selected];
+        ui.set_can_listen(
+            s.layers
+                .iter()
+                .any(|l| l.has_video || matches!(l.source, Source::Sound(..))),
+        );
         ui.set_scene_name(s.name.as_str().into());
         ui.set_applied(self.lib.active.as_ref() == Some(s));
         ui.set_running(self.lib.active.is_some());
@@ -364,6 +401,9 @@ impl App {
             self.lib.selected_layer = None;
             self.editor = Editor::new(self.lib.scenes[i].clone());
             self.editor.bind(ui);
+        }
+        if ui.get_page() == 4 {
+            self.shop.clear(ui);
         }
         ui.set_scroll_goal(0.);
         ui.set_page(0);
@@ -626,13 +666,29 @@ impl App {
         }
         let idx = i.max(0) as usize;
         match k {
+            "listen" => {
+                ensure!(
+                    ui.get_volume() > 0,
+                    "Увеличьте громкость в настройках звука"
+                );
+                ui.set_preview_audio("".into());
+                ui.set_listen(!ui.get_listen());
+                self.play(ui);
+                self.preview(ui, None, false);
+            }
             "show" => self.show(ui)?,
             "dismiss" => ui.set_message("".into()),
             "page" => {
                 if ui.get_page() == i {
                     return Ok(());
                 }
+                if ui.get_page() == 4 {
+                    self.shop.clear(ui);
+                }
                 ui.set_page(i);
+                if i == 4 {
+                    self.shop.command(ui, "shop-refresh", 0)?;
+                }
                 ui.set_message("".into());
                 ui.set_playing(true);
                 ui.set_seconds(0.);
@@ -640,6 +696,8 @@ impl App {
                 self.preview(ui, Some(0.), true);
             }
             "pick" => self.pick(ui, idx)?,
+            "workshop" | "shop-open" | "shop-source" | "shop-prev" | "shop-next"
+            | "shop-refresh" | "shop-install" => self.shop.command(ui, k, idx)?,
 
             "remove" if idx >= SHADERS.len() && idx < self.lib.scenes.len() => {
                 let current = self.lib.selected;
@@ -912,6 +970,25 @@ impl App {
         if !ui.get_message().is_empty() && Instant::now() > self.deadline {
             ui.set_message("".into());
         }
+        if let Some(result) = self.shop.tick(ui) {
+            let result = result.and_then(|scene| {
+                if ui.get_page() == 4 && self.visible {
+                    self.add(ui, vec![scene], 0, false)?;
+                    self.pending_install = Some(self.revision);
+                } else if !self.lib.scenes.contains(&scene) {
+                    self.posters.request(&scene);
+                    self.lib.scenes.push(scene);
+                    self.thumbs.push(Image::default());
+                    self.tiles(ui);
+                    self.persist()?;
+                    self.notice(ui, "Скачанные обои добавлены в библиотеку");
+                }
+                Ok(())
+            });
+            if let Err(e) = result {
+                self.notice(ui, &e.to_string());
+            }
+        }
         while let Ok(job) = self.jobs.try_recv() {
             match job {
                 Job::Done => self.notice(ui, "Пакет сохранён"),
@@ -938,7 +1015,12 @@ impl App {
         }
         while let Ok(report) = self.preview.events.try_recv() {
             match report {
+                Report::Audio(s) if ui.get_listen() => ui.set_preview_audio(s.into()),
                 Report::Error(e) => {
+                    if ui.get_listen() {
+                        ui.set_listen(false);
+                        self.play(ui);
+                    }
                     ui.set_busy(false);
                     self.error = true;
                     ui.set_frame(Image::default());
@@ -978,6 +1060,12 @@ impl App {
             ui.set_frame(image(&f.rgba, PREVIEW_W, PREVIEW_H));
             if ui.get_playing() {
                 ui.set_seconds(f.seconds % ui.get_span().max(1.));
+            }
+            if self.pending_install.take() == Some(f.revision)
+                && ui.get_page() == 0
+                && let Err(e) = self.cmd(ui, "apply", 0)
+            {
+                self.notice(ui, &e.to_string());
             }
             if !f.focused {
                 self.last = Some(f.rgba);

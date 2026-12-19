@@ -195,10 +195,11 @@ impl Scene {
         let mut scene = Self::new(SHADERS[i].into(), Layer::shader(i));
         if i < 2 {
             scene.layers.push(Layer {
-                amount: if i == 0 { 350. } else { 800. },
+                visible: i == 0,
+                amount: if i == 0 { 140. } else { 800. },
                 speed: 0.11,
                 size: 2.,
-                alpha: 76.,
+                alpha: 25.,
                 ..Layer::particles(0)
             });
         }

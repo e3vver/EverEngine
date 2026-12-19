@@ -57,6 +57,17 @@ fn ui_snapshots() -> anyhow::Result<()> {
         Ok(())
     };
     snap("library", &mut app)?;
+    ui.set_page(4);
+    ui.set_shop_info("MotionBGs  ·  Видео MP4".into());
+    ui.set_shop_number(1);
+    ui.set_shop_more(true);
+    ui.set_goods(slint::ModelRc::new(slint::VecModel::from(
+        (0..5)
+            .map(|i| ui.get_tiles().row_data(i).unwrap())
+            .collect::<Vec<_>>(),
+    )));
+    snap("store-layout", &mut app)?;
+    ui.set_page(0);
     assert_eq!(ui.get_frame().size().width, 800);
     let wheel = |dx, dy| {
         ui.window()
@@ -263,6 +274,57 @@ fn ui_snapshots() -> anyhow::Result<()> {
     again.cmd(&other, "restore", 5)?;
     assert_eq!(again.lib.scenes[5].layers[0].zoom, 100.);
     assert_eq!(again.lib.scenes[5].name, "b");
+    again.visibility(&other, true);
+    if let Some(path) = std::env::var_os("EVERENGINE_TEST_AAC") {
+        again.cmd(&other, "page", 0)?;
+        again.files(&other, &DroppedFile(path.into()));
+        let start = Instant::now();
+        while !other.get_can_listen() || other.get_busy() {
+            platform::update_timers_and_animations();
+            again.tick(&other);
+            anyhow::ensure!(start.elapsed().as_secs() < 10, "MP4 not ready");
+            thread::sleep(Duration::from_millis(15));
+        }
+        again.change(&other, "volume", 30.);
+        again.cmd(&other, "listen", 0)?;
+        while other.get_preview_audio() != "Аудиодорожка воспроизводится"
+            || start.elapsed().as_secs_f32() < 2.5
+        {
+            platform::update_timers_and_animations();
+            again.tick(&other);
+            anyhow::ensure!(
+                start.elapsed().as_secs() < 10,
+                "{}",
+                other.get_preview_audio()
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        println!("Preview AAC: {}", other.get_preview_audio());
+        again.cmd(&other, "page", 2)?;
+        assert!(!other.get_listen());
+    }
+    if std::env::var_os("EVERENGINE_STORE_TEST").is_some() {
+        other.set_page(4);
+        again.cmd(&other, "shop-source", 2)?;
+        let start = Instant::now();
+        loop {
+            platform::update_timers_and_animations();
+            again.tick(&other);
+            if other
+                .get_goods()
+                .iter()
+                .filter(|t| t.image.size().width > 0)
+                .count()
+                >= 6
+            {
+                break;
+            }
+            anyhow::ensure!(start.elapsed().as_secs() < 55, "{}", other.get_shop_info());
+            thread::sleep(Duration::from_millis(32));
+        }
+        println!("Live catalog: {} cards", other.get_goods().row_count());
+        again.cmd(&other, "page", 0)?;
+    }
 
     Ok(())
 }

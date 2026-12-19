@@ -554,6 +554,15 @@ impl Renderer {
             }
         }
     }
+    pub fn audio_playing(&self) -> bool {
+        self.audio.values().any(Movie::audio_playing)
+            || self
+                .textures
+                .iter()
+                .flatten()
+                .filter_map(|t| t.movie.as_ref())
+                .any(Decoder::audio_playing)
+    }
     pub fn audio_available(&self) -> Option<bool> {
         let mut found = false;
         for (tex, layer) in self.textures.iter().zip(&self.scene.layers) {
@@ -580,7 +589,11 @@ impl Renderer {
     }
     pub fn volume(&mut self, level: f32) -> Result<()> {
         for (i, (t, l)) in self.textures.iter_mut().zip(&self.scene.layers).enumerate() {
-            let gain = level * l.volume.min(100) as f32 / 100.;
+            let gain = if l.visible {
+                level * l.volume.min(100) as f32 / 100.
+            } else {
+                0.
+            };
             if l.visible && matches!(l.source, Source::Sound(..)) {
                 if gain > 0.
                     && let std::collections::hash_map::Entry::Vacant(slot) = self.audio.entry(i)

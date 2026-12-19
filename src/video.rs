@@ -184,7 +184,6 @@ impl Movie {
             Ok(true)
         }
     }
-    #[cfg(test)]
     pub fn audio_playing(&self) -> bool {
         unsafe {
             self.engine.HasAudio().as_bool()
@@ -198,7 +197,7 @@ impl Movie {
     }
     pub fn volume(&mut self, level: f32) -> Result<()> {
         let v = level.clamp(0., 1.);
-        if self.gain == v {
+        if self.gain == v && (v == 0. || !unsafe { self.engine.GetMuted().as_bool() }) {
             return Ok(());
         }
         unsafe {
@@ -209,8 +208,8 @@ impl Movie {
                 }
             }
             self.engine.SetVolume(v as f64)?;
-            if self.gain == 0. && v > 0. {
-                if self.w == 0 {
+            if v > 0. {
+                if self.w == 0 && self.engine.IsPaused().as_bool() {
                     self.engine.Play()?;
                 }
                 self.engine.SetMuted(false)?;

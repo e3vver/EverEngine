@@ -61,6 +61,12 @@ impl Decoder {
             Self::Standard(m) => m.has_audio(),
         }
     }
+    pub fn audio_playing(&self) -> bool {
+        match self {
+            Self::Direct(s) => s.audio.as_ref().is_some_and(Movie::audio_playing),
+            Self::Standard(m) => m.audio_playing(),
+        }
+    }
     pub fn volume(&mut self, gain: f32) -> Result<()> {
         match self {
             Self::Direct(s) => {
@@ -331,7 +337,8 @@ fn mp4_sound() -> Result<()> {
     use std::{os::windows::process::CommandExt, process::Command, thread, time::Duration};
     use windows::Win32::{Graphics::Direct3D::*, System::Com::*};
     let temp = tempfile::tempdir()?;
-    let path = temp.path().join("silent.mp4");
+    let path = temp.path().join("audio.mp4");
+    let metering = std::env::var_os("EVERENGINE_TEST_METER").is_some();
     let status = Command::new("ffmpeg.exe")
         .creation_flags(0x08000000)
         .args([
@@ -344,7 +351,11 @@ fn mp4_sound() -> Result<()> {
             "-f",
             "lavfi",
             "-i",
-            "anullsrc=r=44100:cl=stereo",
+            if metering {
+                "sine=frequency=110:sample_rate=44100,volume=0.0008"
+            } else {
+                "anullsrc=r=44100:cl=stereo"
+            },
             "-t",
             "3",
             "-c:v",
@@ -376,10 +387,7 @@ fn mp4_sound() -> Result<()> {
             .cast::<ID3D11Multithread>()?
             .SetMultithreadProtected(true);
         let (mut decoder, _, _) = Decoder::open(&device, &path, [640, 360], 0.)?;
-        let running = |m: &Decoder| match m {
-            Decoder::Direct(s) => s.audio.as_ref().is_some_and(Movie::audio_playing),
-            Decoder::Standard(m) => m.audio_playing(),
-        };
+        let running = Decoder::audio_playing;
         assert!(decoder.has_audio());
         for gain in [0.4, 0., 0.22] {
             for _ in 0..120 {
@@ -390,6 +398,10 @@ fn mp4_sound() -> Result<()> {
                 thread::sleep(Duration::from_millis(20));
             }
             assert_eq!(running(&decoder), gain > 0.);
+            if metering {
+                println!("meter {gain}");
+                thread::sleep(Duration::from_millis(1500));
+            }
         }
         println!(
             "AAC play / mute / resume on DXVA = {}",

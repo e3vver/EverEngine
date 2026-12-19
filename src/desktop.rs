@@ -281,7 +281,8 @@ pub fn behavior(prefs: &Prefs, manual: bool) -> (Behavior, f32) {
             return (mode, 0.);
         }
         let mut window = false;
-        if !full && !maximized && prefs.sound.window != 2 {
+        let desktop_focused = matches!(class.as_str(), "WorkerW" | "Progman" | "EverEngineCanvas");
+        if !desktop_focused && !full && !maximized && prefs.sound.window != 2 {
             let _ = EnumWindows(
                 Some(visible_app),
                 LPARAM(std::ptr::addr_of_mut!(window) as isize),

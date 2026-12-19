@@ -96,124 +96,137 @@ Varying vertex(uint id : SV_VertexID, uint inst : SV_InstanceID) {
     return o;
 }
 
-float3 rainbow(float x){
-    return .54+.46*cos(6.283185*(x+float3(.0,.67,.34)));
-}
 float3 spectrum(float2 p,float t){
     float2 m=cursor*float2(aspect,1.);
     float d=distance(p,m);
-    float warp=exp(-6.*d*d);
-    p.y-=.10*warp*sin(15.*d-t*2.)+m.y*.4*warp;
-    p.x+=.035*warp*cos(t*1.5+17.*d);
-    float u=.33*p.x-t*.066;
-    float3 c=float3(.012,.008,.046)+rainbow(u+.2)*(.025+.12*warp);
-    [unroll]for(int i=0;i<7;i++){
-        float f=i/6.;
-        float x=p.x+.13*f;
-        float y=.146*sin(3.55*x+t*.54+f*1.57)+.069*cos(6.8*x-t*.79+2.35*f);
-        y+=.035*sin(11.*x-t*.66+f*2.)+(.36*f-.18)*(.66+.34*cos(t*.62+3.*x));
-        float r=p.y-y;
-        float3 hue=rainbow(.33*x+.75*f+.25+t*.051+.09*warp);
-        hue*=hue;
-        float halo=exp(-abs(r)*19.);
-        float edge=exp(-abs(r)*346.);
-        float filaments=pow(saturate(.5+.5*cos(r*580.+12.*x+t*1.8)),7.);
-        float ribbon=exp(-abs(r-.009)*64.);
-        c=lerp(c,hue*.26,smoothstep(.002,-.002,r)*ribbon*.34);
-        c+=hue*(halo*.22+edge*1.8+ribbon*(.45+.23*filaments))+.44*edge;
+    p=rotate(p+.05*m,.53);
+    p.y+=-.132+.038*exp(-d*d*7.)+.09*sin(p.x*3.1+t*.18);
+    float3 c=lerp(float3(.025,.034,.069),float3(.091,.078,.147),saturate(.6-p.y));
+    [unroll]for(int i=0;i<5;i++){
+        float f=i*.25;
+        float a=3.1*p.x+.56*f+.3*sin(.14*t+f*2.7);
+        float y=p.y+.14*cos(a)+.11*sin(p.x*4.8-.13*t+f*2.)+.54*(f-.5);
+        float h=sin(a*.78+f*4.-t*.15)*.5+.5;
+        float3 silk=lerp(float3(.17,.43,.48),float3(.41,.30,.56),h);
+        silk=lerp(silk,float3(.62,.42,.4),smoothstep(.75,1.,h)*f);
+        float rim=exp(-abs(y)*36.);
+        float shade=exp(-abs(y)*9.)*(.46+.33*cos(12.*y+a+f*4.));
+        float lines=.018*sin(1100.*y+4.*sin(a))*exp(-abs(y)*12.);
+        c=lerp(c,float3(.038,.041,.087),.66*smoothstep(-.004,.012,y));
+        c+=silk*(shade+rim*.31+lines)+.083*exp(-abs(y)*285.);
     }
-    float2 g=rotate(p,-.45)*float2(5.,29.);
-    g.x+=t*1.7;
-    float h=hash2(floor(g));
-    float2 cell=frac(g)-.5;
-    c+=rainbow(h+u)*smoothstep(.72,1.,h)*exp(-abs(cell.y)*32.-abs(cell.x)*9.)*.65;
-    return 1.-exp(-c*(1.15+strength));
+    return c*(1.02-.14*dot(p,p));
+}
+float3 skyPoints(float2 uv,float freq){
+    float2 q=uv*freq;
+    float2 cell=floor(q);
+    float h=hash2(cell);
+    float2 z=frac(q)-.18-.64*float2(hash2(cell+5.1),hash2(cell+13.8));
+    float r=dot(z,z);
+    float bright=smoothstep(.87,1.,h);
+    return lerp(float3(.45,.7,1.),float3(1.,.82,.64),hash2(cell+25.))*
+        (exp(-r*940.)+.047*exp(-r*65.))*bright*bright;
+}
+float2 advanceRay(float2 state,float arc){
+    float dt=arc/16.;
+    float u=state.x, v=state.y;
+    [unroll]for(int i=0;i<16;i++){
+        v+=dt*.5*u*(1.5*u-1.);
+        u=clamp(u+v*dt,-1.,2.);
+        v+=dt*.5*u*(1.5*u-1.);
+    }
+    return float2(u,v);
+}
+float4 accretion(float u,float2 dir,float t){
+    float r=1./max(.001,u);
+    float envelope=smoothstep(2.78,3.8,r)*(1.-smoothstep(8.,18.,r));
+    float temp=pow(saturate(3.9/r),1.85);
+    float beam=1.-.53*dir.x*sqrt(saturate(4./r));
+    float2 rot=rotate(dir,t*3.1/pow(max(r,2.),1.5)+.55*r);
+    float warp=fbm(rot*3.+r*.62);
+    float grain=fbm(float2(5.2*r+rot.x+1.5*warp,rot.y*3.+rot.x));
+    float strands=lerp(noise(float2(r*25.+grain+warp,rot.y*6.)),.5,saturate(fwidth(r)*16.));
+    float emission=(.28+.86*grain*grain+.31*strands+.22*warp)*temp*beam;
+    float3 heat=lerp(float3(.65,.27,.12),float3(1.,.83,.63),sqrt(temp)*.88);
+    heat+=.12*float3(.34,.62,.97)*temp*beam;
+    return float4(heat*emission,envelope);
 }
 float3 orbit(float2 p,float t){
-    p=rotate(p,.245);
-    float r=length(p);
-    float a=atan2(p.y,p.x);
-    float3 ember=float3(1.,.251,.065), ice=float3(.25,.36,1.);
-    float3 c=float3(.008,.009,.025)+ice*pow(saturate(.76-r*.69),2.)*.26;
-    float haze=fbm(rotate(p,1.)*float2(1.7,6.)+t*.036);
-    c+=lerp(ice,ember,saturate(p.x+.5))*haze*haze*.28;
-    float2 q=p;
-    q.y+=.14*exp(-abs(p.x)*4.7);
-    float disk=length(q*float2(.85,5.));
-    float bands=noise(float2(disk*125.,t*.11));
-    float plume=.38+.62*noise(float2(p.x*11.+t*.42,disk*20.));
-    c+=ember*pow(saturate(1.-disk),3.)*bands*(1.+strength*2.);
-    float rim=abs(r-.205);
-    float corona=fbm(rotate(p/max(r,.001),t*.115)*3.1+r*17.);
-    c+=lerp(ember,ice,.43+.39*cos(a+.73))*exp(-rim*10.)*(.23+corona*1.3);
-    c*=smoothstep(.2,.206,r);
-    c+=float3(1.,.77,.57)*exp(-rim*410.)*(.65+corona);
-    c+=ember*exp(-rim*92.)*(.5+cos(a+1.6)*.45);
-    float y=p.y-.035-.022*exp(-p.x*p.x*20.)-.003*sin(p.x*13.+t*.4);
-    float beam=exp(-abs(y)*36.)*exp(-abs(p.x)*2.8);
-    float streak=noise(float2(p.x*4.+t*.48,y*430.));
-    c+=ember*beam*(.62+1.46*plume+streak);
-    c+=float3(1.,.85,.56)*exp(-abs(y)*195.-abs(p.x)*2.45)*(1.6+streak);
-    return 1.-exp(-c*1.44);
+    p=rotate(p,.095);
+    float d=max(.00001,length(p));
+    float2 radial=p/d;
+    float rs=.065;
+    float b=d/rs;
+    float inclination=.092+.009*sin(t*.097);
+    float phi=atan2(inclination,radial.y);
+    float2 dir=normalize(float2(radial.x*sin(phi),cos(phi))+.00001);
+    float2 ray=advanceRay(float2(0.,1./max(b,.1)),phi);
+    float4 front=accretion(ray.x,dir,t);
+    float2 secondary=advanceRay(ray,3.141593);
+    float4 back=accretion(secondary.x,-dir,t);
+    float impact=b-2.598;
+    float2 sky=radial*(d-rs*log(1.+2./max(.001,impact)))+float2(t*.001,0.);
+    float dust=fbm(sky*float2(2.6,6.1)+42.);
+    float band=exp(-abs(sky.y+.2*sky.x-.13)*5.);
+    float3 bg=float3(.009,.013,.022)+float3(.12,.133,.16)*dust*dust*(.44+band);
+    bg+=.58*skyPoints(sky,52.)+.28*skyPoints(sky,109.);
+    float3 c=bg*smoothstep(.0,.07,impact);
+    c=lerp(c,back.rgb*.49,back.a);
+    float photon=exp(-abs(impact)*57.)+.22*exp(-abs(impact)*8.);
+    c+=float3(.83,.61,.43)*photon*.61;
+    c=lerp(c,front.rgb,front.a);
+    float glow=exp(-abs(p.y-.027)*19.)*exp(-1.35*abs(p.x));
+    c+=float3(.31,.18,.083)*(glow+.20*exp(-abs(impact)*1.37))*(1.-.48*radial.x)*smoothstep(-.42,-.01,impact);
+    return pow(1.-exp(-max(0.,c)*1.47),.86);
 }
 float3 mercury(float2 p,float t){
     float2 m=cursor*float2(aspect,1.);
-    float2 delta=p-m;
-    float d=length(delta);
-    float2 q=rotate(p,.5+.18*sin(t*.2))*2.4;
-    q+=delta/(d+.03)*exp(-3.8*d)*sin(d*31.-t*3.)*(.18+.48*strength);
-    [unroll]for(int i=1;i<=4;i++){
-        float f=i;
-        q+=.72/f*sin(q.yx*(1.36+.42*f)+float2(.8,-.4)*t*.52+f*1.68);
-        q=rotate(q,.6);
+    float2 diff=p-m;
+    float d=length(diff);
+    float2 q=rotate(p+.095*m,-.45)*2.;
+    float k=t*.14;
+    q+=.052*diff*exp(-d*3.)*sin(d*19.-t*1.35);
+    [unroll]for(int j=1;j<=4;j++){
+        float f=j;
+        q+=.38/f*cos(q.yx*(1.56*f)+float2(k+f,1.7-k*.87)+.46*sin(q.xy*2.-k));
     }
-    float phase=q.x*2.7+sin(q.y*3.1+t*.3);
-    float z=.5+.5*sin(phase);
-    float3 c=lerp(float3(.018,.021,.039),float3(.26,.34,.52),pow(z,3.2));
-    c+=float3(.76,.87,1.)*exp(-abs(z-.93)*18.);
-    c+=float3(.77,.55,.44)*exp(-abs(z-.41)*21.)*smoothstep(-.8,.7,q.y);
-    c+=rainbow(q.y*.21+t*.03)*.16*exp(-abs(z-.72)*8.);
-    c+=float3(.27,.58,1.)*exp(-d*6.)*(.65+.35*sin(phase));
-    return c*(1.-.33*dot(p,p));
+    float z=q.y+.3*sin(q.x*1.65+k)+.14*sin(3.2*q.y+q.x*.9-k);
+    float h=sin(5.*z+.42*sin(q.x*3.+k))*.5+.5;
+    float3 c=lerp(float3(.034,.046,.069),float3(.27,.32,.38),smoothstep(.11,.96,h));
+    c+=float3(.26,.29,.31)*exp(-abs(h-.79)*10.);
+    c+=float3(.24,.205,.168)*exp(-abs(h-.22)*19.)*(.5+.45*cos(q.x*2.+k));
+    c+=float3(.14,.155,.18)*exp(-abs(h-.755)*72.);
+    c+=float3(.085,.12,.155)*exp(-d*4.);
+    return c*(.84+.16*cos(p.y*6.+q.x));
 }
 float3 evening(float2 p,float t){
-    p.y+=.09;
-    float2 q=p;
-    float water=smoothstep(.193,.197,q.y);
-    float ripples=noise(float2(q.x*14.+t*.3,q.y*255.-t*.87));
-    if(p.y>.195){q.y=.39-p.y+.033*(ripples-.5);q.x+=.03*(ripples-.5);}
-    float3 c=lerp(float3(.086,.08,.28),float3(.89,.34,.41),smoothstep(-.47,.05,q.y));
-    c=lerp(c,float3(1.,.68,.37),smoothstep(-.12,.21,q.y));
-    float sun=length(q-float2(.17,-.017));
-    c+=float3(1.,.54,.23)*.75*exp(-sun*7.);
-    c=lerp(c,float3(1.,.955,.765),1.-smoothstep(.094,.096,sun));
-    float fog=fbm(q*float2(2.,16.)+float2(-t*.042,.1));
-    c+=float3(.34,.19,.2)*smoothstep(.49,.83,fog);
-    [unroll]for(int i=0;i<4;i++){
-        float f=i;
-        float x=q.x*(3.25+f*.42)+f*5.7;
-        float ridge=.056+f*.066-.164*noise(float2(x,f*3.))-.034*noise(float2(x*4.3,f))-.011*noise(float2(x*29.,.1));
-        ridge+=.115*exp(-abs(q.x-.145)*5.5)-.085*abs(q.x);
-        float3 peak=lerp(float3(.64,.247,.32),float3(.067,.041,.134),f/3.);
-        peak+=float3(.26,.115,.08)*exp(-abs(q.x-.17)*5.)+.07*saturate((q.y-ridge)*10.);
-        c=lerp(c,peak,smoothstep(ridge-.002,ridge+.001,q.y));
+    float2 sun=p-float2(.265,-.071);
+    float r=length(sun);
+    float3 c=lerp(float3(.078,.106,.192),float3(.78,.449,.337),smoothstep(-.55,.09,p.y));
+    float dusk=fbm(p*float2(3.8,12.)+float2(.026*t,0.));
+    c*=.77+.28*dusk;
+    c+=float3(.37,.205,.082)*exp(-r*5.2);
+    c=lerp(c,float3(.97,.795,.577),1.-smoothstep(.063,.065,r));
+    [unroll]for(int j=0;j<6;j++){
+        float f=j/5.;
+        float x=p.x*(2.6+f*1.3)+j*9.1;
+        float ridge=.24*f-.014+.095*sin(x*2.1)+.26*(fbm(float2(x*2.,j+22.))-.5);
+        float mist=fbm(float2(p.x*3.+t*.029,p.y*16.+j));
+        float3 mountain=lerp(float3(.405,.267,.314),float3(.03,.042,.083),f);
+        mountain+=float3(.12,.082,.065)*mist*exp(-abs(p.y-ridge)*10.);
+        c=lerp(c,mountain,smoothstep(ridge-.002,ridge+.002,p.y));
     }
-    c=lerp(c,c*float3(.69,.64,.85)+.028*ripples,water);
-    c+=float3(1.,.58,.26)*water*exp(-abs(p.x-.17)*11.)*smoothstep(.59,.87,ripples);
     return c;
 }
 float3 jade(float2 p,float t){
-    float2 q=rotate(p,-.57)*2.35;
-    q.y+=.36*sin(q.x*1.46+t*.24);
-    float a=fbm(q+float2(t*.103,-t*.048));
-    float b=fbm(q*1.5+2.3*a-float2(.11,.07)*t);
-    float cloud=fbm(q*1.75+float2(2.4*a,2.7*b)+t*.048);
-    float v=.56*cloud+.29*b+.15*a-.19*abs(q.y);
-    float3 c=lerp(float3(.005,.017,.041),float3(.014,.22,.249),smoothstep(.015,.43,v));
-    c=lerp(c,float3(.205,.813,.66),smoothstep(.39,.66,v));
-    c+=float3(.77,.82,.59)*smoothstep(.54,.89,v)*(.67+strength);
-    c+=float3(.57,.34,.12)*exp(-abs(v-.51)*21.)*b;
-    return c;
+    float2 q=rotate(p,.33)*2.1;
+    float a=fbm(q+float2(.025*t,3.7));
+    float b=fbm(q*1.6+1.75*a-float2(0.,.04*t));
+    float c=fbm(q+2.7*float2(a,b)+float2(.017*t,.024*t));
+    float3 fog=lerp(float3(.014,.039,.056),float3(.068,.236,.227),smoothstep(.15,.64,c));
+    fog+=float3(.31,.36,.33)*smoothstep(.52,.92,c)*(.35+.86*b);
+    fog+=float3(.12,.15,.152)*exp(-abs(q.y+1.35*a-.6)*2.)*c;
+    return fog*(1.-.37*dot(p,p));
 }
 float2 readMask(int n,float2 uv){
     float2 m=0.;

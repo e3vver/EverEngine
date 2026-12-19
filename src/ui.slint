@@ -173,11 +173,21 @@ export component Engine inherits Window {
     out property<bool> covered:root.page==0 && root.scroll-pos>=hero-height - 0.5px;
     in property<float> flash;
     in property<[Tile]> tiles;
+    in property<[Tile]> goods;
+    in property<bool> shop-more;
+    in property<bool> shop-busy;
+    in property<int> shop-number;
+    in property<int> shop-source;
+    in property<string> shop-info;
+    in-out property<bool> ultra;
     in property<[Row]> layers;
     in property<[Param]> params;
     in property<[Choice]> settings;
     in property<int> settings-tab;
     in property<bool> sound-on;
+    in property<bool> listen;
+    in property<bool> can-listen;
+    in property<string> preview-audio;
     in property<bool> audio-layer;
     in property<int> volume;
     in property<int> current;
@@ -196,11 +206,12 @@ export component Engine inherits Window {
     Rectangle{x:0;y:0;width:68px;height:100%;background:#0b0b0deb;
         Rectangle{x:parent.width - 1px;width:1px;height:100%;background:#ffffff18;}
         Image{y:15px;source:@image-url("icons/ever.svg");width:45px;height:45px;}
-        RailItem{y:83px;hint:"Библиотека";icon:@image-url("icons/library.svg");selected:root.page==0;clicked=>{root.cmd("page",0);}}
+        RailItem{y:83px;hint:"Библиотека";icon:@image-url("icons/library.svg");selected:root.page==0 || root.page==4;clicked=>{root.cmd("page",0);}}
         RailItem{y:133px;hint:"Редактор";icon:@image-url("icons/layers.svg");selected:root.page==1;clicked=>{root.cmd("page",1);}}
         RailItem{y:parent.height - 111px;hint:"Настройки";icon:@image-url("icons/settings.svg");selected:root.page==2;clicked=>{root.cmd("page",2);}}
         RailItem{y:parent.height - 61px;hint:"О программе";icon:@image-url("icons/info.svg");selected:root.page==3;clicked=>{root.cmd("page",3);}}
     }
+    Muted{x:parent.width - 255px;y:parent.height - 23px;width:229px;height:22px;horizontal-alignment:right;color:#94949e;font-size:9px;text:"Designed By Ever & Codex :3";}
     main:=Rectangle{x:94px;y:23px;width:parent.width - 120px;height:parent.height - 46px;
         if root.page==0:TouchArea{
             scroll-event(e)=>{
@@ -208,6 +219,7 @@ export component Engine inherits Window {
                 accept
             }
             Heading{x:0;y:0;height:37px;font-size:21px;text:"EverEngine";}
+            Select{x:175px;y:0;width:278px;height:37px;options:["Библиотека","Магазин"];current:0;choose(i)=>{if(i==1){root.cmd("page",4);}}}
             Button{x:parent.width - 305px;y:0;width:148px;height:37px;label:"Открыть папку";icon:@image-url("icons/folder.svg");clicked=>{root.cmd("folder",0);}}
             Button{x:parent.width - 146px;y:0;width:146px;height:37px;label:"Добавить";icon:@image-url("icons/plus.svg");selected:true;clicked=>{root.cmd("import",0);}}
             viewport:=Rectangle{x:0;y:60px;width:parent.width;height:parent.height - 60px;clip:true;
@@ -216,8 +228,9 @@ export component Engine inherits Window {
                 Rectangle{background:@linear-gradient(180deg,#04050a00 38%,#05060a41 62%,#020308e5 100%);}
                 Rectangle{border-width:1px;border-radius:16px;border-color:#ffffff24;}
                 TouchArea{moved=>{root.hover(self.mouse-x,self.mouse-y,self.width,self.height);}}
+                if root.can-listen:Button{x:20px;y:19px;width:153px;height:36px;selected:root.listen;label:root.listen ? "Выключить звук" : "Послушать";clicked=>{root.cmd("listen",0);}}
                 Heading{x:26px;y:parent.height - 90px;height:39px;font-size:24px;width:parent.width - 395px;text:root.scene-name;}
-                Muted{x:28px;y:parent.height - 48px;height:22px;width:parent.width - 395px;text:root.subtitle;color:#d9d9e3;}
+                Muted{x:28px;y:parent.height - 48px;height:22px;width:parent.width - 395px;text:root.listen ? root.preview-audio : root.subtitle;color:#d9d9e3;}
                 Button{x:parent.width - 351px;y:parent.height - 70px;height:44px;width:152px;label:"В редактор";icon:@image-url("icons/edit.svg");clicked=>{root.cmd("page",1);}}
                 Button{x:parent.width - 187px;y:parent.height - 70px;height:44px;width:161px;primary:true;enabled:!root.busy && !root.applied;
                     label:root.applied ? "Установлено" : "Установить";icon:root.applied ? @image-url("icons/check.svg") : @image-url("icons/desktop.svg");clicked=>{root.cmd("apply",0);}}
@@ -372,12 +385,42 @@ export component Engine inherits Window {
                 Muted{x:20px;y:parent.height - 41px;height:35px;width:parent.width - 40px;wrap:word-wrap;text:root.settings-tab==1 ? "На паузе и при выгрузке звук всегда выключен." : root.settings-tab==2 ? "При нескольких правилах приоритет у выгрузки, затем у паузы." : "Частота кадров видео ограничена частотой исходного ролика.";}
             }
         }
+        if root.page==4:Rectangle{
+            Heading{x:0;y:0;height:37px;font-size:21px;text:"EverEngine";}
+            Select{x:175px;y:0;width:278px;height:37px;options:["Библиотека","Магазин"];current:1;choose(i)=>{if(i==0){root.cmd("page",0);}}}
+            Button{x:parent.width - 318px;y:0;width:158px;height:37px;label:"Steam Workshop ↗";clicked=>{root.cmd("workshop",0);}}
+            Button{x:parent.width - 151px;y:0;width:151px;height:37px;label:"Открыть папку";icon:@image-url("icons/folder.svg");clicked=>{root.cmd("folder",0);}}
+            Select{x:0;y:57px;width:min(parent.width - 203px,559px);height:36px;options:["Новые","Природа","Космос","VSTHEMES"];current:root.shop-source;choose(i)=>{root.cmd("shop-source",i);}}
+            if root.shop-source!=3:Select{x:parent.width - 180px;y:57px;width:180px;height:36px;options:["HD","До 4K"];current:root.ultra ? 1 : 0;choose(i)=>{root.ultra=i==1;}}
+            if root.goods.length>0:ScrollView{
+                x:0;y:110px;width:parent.width;height:parent.height - 165px;
+                content-width:self.visible-width;content-height:ceil(root.goods.length/3)*(card-height + 13px);
+                property<length> card-height:min(279px,self.visible-width*0.17 + 61px);
+                for tile[i] in root.goods:Box{
+                    width:(parent.width - 32px)/3;height:card-height;x:mod(i,3)*(self.width + 13px);y:floor(i/3)*(self.height + 13px);clip:true;
+                    Rectangle{x:1px;y:1px;width:parent.width - 2px;height:parent.height - 62px;background:#1a1b22;
+                        Image{source:tile.image;width:100%;height:100%;image-fit:cover;}
+                        TouchArea{mouse-cursor:MouseCursor.pointer;clicked=>{root.cmd("shop-open",i);}}
+                    }
+                    Label{x:13px;y:parent.height - 56px;height:51px;width:parent.width - 141px;wrap:word-wrap;font-size:10.5px;text:tile.title;}
+                    Button{x:parent.width - 118px;y:parent.height - 47px;height:34px;width:107px;enabled:!root.shop-busy;selected:true;label:"Установить";clicked=>{root.cmd("shop-install",i);}}
+                }
+            }
+            if root.goods.length==0:Box{x:0;y:110px;width:parent.width;height:parent.height - 165px;
+                Label{y:parent.height/2 - 43px;height:45px;width:parent.width - 35px;wrap:word-wrap;horizontal-alignment:center;text:root.shop-info;}
+                if !root.shop-busy:Button{width:181px;y:parent.height/2 + 19px;height:36px;label:"Повторить";clicked=>{root.cmd("shop-refresh",0);}}
+            }
+            if root.goods.length>0:Muted{x:0;y:parent.height - 42px;height:43px;width:parent.width - 294px;wrap:word-wrap;text:root.shop-info;}
+            Button{x:parent.width - 274px;y:parent.height - 36px;width:91px;height:36px;label:"Назад";enabled:root.shop-number>1 && !root.shop-busy;clicked=>{root.cmd("shop-prev",0);}}
+            Label{x:parent.width - 181px;y:parent.height - 36px;width:89px;height:36px;horizontal-alignment:center;text:"Стр. "+root.shop-number;}
+            Button{x:parent.width - 90px;y:parent.height - 36px;width:90px;height:36px;label:"Далее";enabled:root.shop-more && !root.shop-busy;clicked=>{root.cmd("shop-next",0);}}
+        }
         if root.page==3:Rectangle{
             Heading{x:0;y:0;height:37px;font-size:21px;text:"О программе";}
             Box{x:0;y:60px;width:100%;height:parent.height - 60px;
                 Image{y:45px;width:85px;height:85px;source:@image-url("icons/ever.svg");}
                 Heading{y:146px;height:35px;font-size:24px;text:"EverEngine";}
-                Muted{y:190px;height:22px;text:"1.2.0   ·   Rust   /   Slint   /   Direct3D 11";}
+                Muted{y:190px;height:22px;text:"1.3.0   ·   Rust   /   Slint   /   Direct3D 11";}
                 Label{y:244px;text:"Локальные живые обои и редактор сцен для Windows";}
                 Muted{y:277px;text:"Unbounded   ·   SIL Open Font License 1.1";}
                 Button{y:323px;height:37px;width:204px;label:"GitHub  ·  e3vver";clicked=>{root.cmd("github",0);}}

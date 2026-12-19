@@ -28,6 +28,7 @@ pub struct Request {
     pub scene: Option<Scene>,
     pub prefs: Prefs,
     pub paused: bool,
+    pub listen: bool,
     pub revision: u64,
     pub seek: Option<f32>,
     pub focus: Option<(usize, Instant)>,
@@ -273,7 +274,11 @@ fn run(
                     } else {
                         Behavior::Continue
                     },
-                    0.,
+                    if req.listen && !req.paused {
+                        req.prefs.sound.volume.min(100) as f32 / 100.
+                    } else {
+                        0.
+                    },
                 )
             } else {
                 desktop::behavior(&req.prefs, req.paused)
@@ -366,7 +371,7 @@ fn run(
             if preview {
                 p.r.hover(*cursor.lock().unwrap());
             }
-            if !preview && p.shown {
+            if preview || p.shown {
                 p.r.volume(volume)?;
             }
             if Instant::now() >= due {
@@ -397,11 +402,11 @@ fn run(
             req.scene = None;
             continue;
         }
-        if !preview {
+        if !preview || req.listen {
             let sound = &req.prefs.sound;
             let info = if mode != Behavior::Continue {
                 "Обои на паузе или выгружены"
-            } else if !sound.enabled {
+            } else if !sound.enabled && !preview {
                 "Звук выключен"
             } else if sound.volume == 0 {
                 "Общая громкость на нуле"
@@ -412,7 +417,10 @@ fn run(
                     Some(true) if volume == 0. => {
                         "Сейчас звук отключён правилом для окон или батареи"
                     }
-                    Some(true) => "Звук обоев включён",
+                    Some(true) if player.as_ref().is_some_and(|p| p.r.audio_playing()) => {
+                        "Аудиодорожка воспроизводится"
+                    }
+                    Some(true) => "Ожидание запуска аудиодорожки",
                 }
             };
             if audio != info || changed {

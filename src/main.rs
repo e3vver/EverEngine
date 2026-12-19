@@ -9,6 +9,8 @@ mod posters;
 mod pressure;
 mod render;
 mod runtime;
+mod shop;
+mod store;
 mod stream;
 #[cfg(test)]
 mod tests;
