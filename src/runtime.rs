@@ -39,8 +39,8 @@ pub enum Report {
     State(String),
     Thumb(usize, Vec<u8>),
 }
-pub const PREVIEW_W: u32 = 800;
-pub const PREVIEW_H: u32 = 450;
+pub const PREVIEW_W: u32 = 1280;
+pub const PREVIEW_H: u32 = 720;
 
 pub struct Worker {
     send: Sender<Request>,

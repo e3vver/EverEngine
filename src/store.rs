@@ -4,22 +4,17 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
-use std::{
-    fs,
-    io::{Read, Seek},
-    os::windows::process::CommandExt,
-    path::PathBuf,
-    process::Command,
-};
+use std::{fs, io::Read, os::windows::process::CommandExt, path::PathBuf, process::Command};
 use tempfile::NamedTempFile;
 use url::Url;
 
 pub const WORKSHOP: &str = "https://steamcommunity.com/app/431960/workshop/";
-pub const START: [&str; 4] = [
+pub const START: [&str; 5] = [
     "https://motionbgs.com/",
     "https://motionbgs.com/tag:nature/",
     "https://motionbgs.com/tag:space/",
     "https://vsthemes.org/wallpapers/",
+    "https://motionbgs.com/4k/",
 ];
 const FEED: &str = "https://t.me/s/versusthemes";
 
@@ -28,6 +23,7 @@ pub struct Item {
     pub title: String,
     pub page: Url,
     cover: Url,
+    pub uhd: bool,
 }
 pub struct Page {
     pub items: Vec<Item>,
@@ -186,14 +182,21 @@ fn parse(base: &Url, h: &str) -> Page {
         } {
             continue;
         }
-        let Some(cover) = ["data-src", "data-original", "src"]
-            .iter()
-            .find_map(|k| attr(img, k).and_then(|s| link(base, s)))
-        else {
+        let high = a[2]
+            .split_once("<source")
+            .and_then(|p| p.1.split_once('>'))
+            .and_then(|(tag, _)| attr(tag, "srcset"))
+            .and_then(|s| link(base, s));
+        let Some(cover) = high.or_else(|| {
+            ["data-src", "data-original", "src"]
+                .iter()
+                .find_map(|k| attr(img, k).and_then(|s| link(base, s)))
+        }) else {
             continue;
         };
         if !items.iter().any(|i: &Item| i.page == url) {
             items.push(Item {
+                uhd: a[2].contains(" 4K ") || cover.path().contains("3840x2160"),
                 page: url,
                 cover,
                 title: clean(title.trim_end_matches(" live wallpaper"))
@@ -238,6 +241,7 @@ fn feed(h: &str) -> Result<Page> {
         let cover = Url::parse(&image[1])?;
         if allowed(&cover) {
             items.push(Item {
+                uhd: false,
                 page: Url::parse(&format!("https://vsthemes.org/s/{}", &key[1]))?,
                 cover,
                 title: clean(title.0).chars().take(120).collect(),
@@ -251,31 +255,120 @@ fn feed(h: &str) -> Result<Page> {
         mirror: true,
     })
 }
+pub const VS_FILTERS: [&str; 18] = [
+    "",
+    "anime/",
+    "games/",
+    "girl/",
+    "cars/",
+    "abstract/",
+    "nature/",
+    "space/",
+    "music/",
+    "fantasy/",
+    "cities/",
+    "animals/",
+    "minimal/",
+    "computer/",
+    "cartoons/",
+    "films/",
+    "other/",
+    "memes/",
+];
+pub fn listing(source: usize, category: usize, query: &str) -> Result<Url> {
+    let vs = source == 3;
+    let base = Url::parse(START[source])?;
+    if query.trim().is_empty() {
+        if vs {
+            return Ok(base.join(VS_FILTERS.get(category).context("Категория не найдена")?)?);
+        }
+        return Ok(base);
+    }
+    let mut url = base.join("/search")?;
+    url.query_pairs_mut().append_pair("q", query.trim());
+    if vs {
+        url.query_pairs_mut()
+            .append_pair("cat", "30")
+            .append_pair("special", "0");
+    }
+    Ok(url)
+}
+fn site_catalog(base: &Url) -> Result<Page> {
+    let data = crate::versus::visit(base, None)?;
+    let v: serde_json::Value = serde_json::from_str(&data)?;
+    let rows = v["items"]
+        .as_array()
+        .context("VSTHEMES не вернул каталог")?;
+    let mut items = Vec::new();
+    for row in rows {
+        let Some(page) = row[0].as_str().and_then(|s| link(base, s)) else {
+            continue;
+        };
+        if page.host_str() != Some("vsthemes.org")
+            || !page.path().starts_with("/wallpapers/")
+            || !page.path().ends_with(".html")
+            || items.iter().any(|i: &Item| i.page == page)
+        {
+            continue;
+        }
+        let Some(cover) = row[2].as_str().and_then(|s| link(base, s)) else {
+            continue;
+        };
+        let raw = row[1].as_str().unwrap_or("").trim();
+        let title = raw
+            .strip_prefix("Живые обои «")
+            .and_then(|s| s.strip_suffix('»'))
+            .unwrap_or(raw)
+            .chars()
+            .take(120)
+            .collect();
+        items.push(Item {
+            uhd: false,
+            page,
+            cover,
+            title,
+        });
+    }
+    let next = v["next"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .and_then(|s| link(base, s))
+        .filter(|u| {
+            u.host_str() == base.host_str()
+                && u != base
+                && (u.path().starts_with("/wallpapers/") || u.path() == "/search")
+        });
+    if items.is_empty() {
+        ensure!(
+            base.path() == "/search" && v["title"].as_str().is_some_and(|s| s.contains("Поиск")),
+            "VSTHEMES не отдал ленту. Проверьте подключение и WebView2"
+        );
+    }
+    Ok(Page {
+        items,
+        next,
+        mirror: false,
+    })
+}
 pub fn catalog(url: Url) -> Result<Page> {
-    let vs = url.as_str() == START[3];
-    let mut page = if url.host_str() == Some("t.me") {
-        feed(&html(url)?.0)?
-    } else {
-        match html(url) {
-            Ok((h, base)) => parse(&base, &h),
-            Err(_) if vs => Page {
-                items: vec![],
-                next: None,
-                mirror: false,
-            },
+    let page = match url.host_str() {
+        Some("t.me") => feed(&html(url)?.0)?,
+        Some("vsthemes.org") => match site_catalog(&url) {
+            Ok(p) => p,
+            Err(_) if url.as_str() == START[3] => feed(&html(Url::parse(FEED)?)?.0)?,
             Err(e) => return Err(e),
+        },
+        _ => {
+            let (h, base) = html(url)?;
+            parse(&base, &h)
         }
     };
-    if page.items.is_empty() && !page.mirror && vs {
-        page = feed(&html(Url::parse(FEED)?)?.0)?;
-    }
     ensure!(
         !page.items.is_empty(),
-        "Источник не вернул обои. Попробуйте другую категорию"
+        "Обои не найдены. Измените запрос или выберите другую категорию"
     );
     Ok(page)
 }
-
 fn ident(url: &Url) -> String {
     use std::hash::{Hash, Hasher};
     let mut hash = std::hash::DefaultHasher::new();
@@ -286,7 +379,7 @@ pub fn cover(item: &Item) -> Result<Vec<u8>> {
     let path = data()
         .join("Store")
         .join(format!("{}.thumb", ident(&item.cover)));
-    if fs::metadata(&path).is_ok_and(|m| m.len() == 320 * 180 * 4) {
+    if fs::metadata(&path).is_ok_and(|m| m.len() == 480 * 270 * 4) {
         return Ok(fs::read(path)?);
     }
     let (f, _) = fetch(item.cover.clone(), 6 << 20)?;
@@ -298,7 +391,7 @@ pub fn cover(item: &Item) -> Result<Vec<u8>> {
     reader.limits(limits);
     let bytes = reader
         .decode()?
-        .resize_to_fill(320, 180, image::imageops::FilterType::Triangle)
+        .resize_to_fill(480, 270, image::imageops::FilterType::Lanczos3)
         .into_rgba8()
         .into_raw();
     let _ = package::atomic_write(&path, &bytes);
@@ -332,41 +425,71 @@ fn download(base: &Url, h: &str, ultra: bool) -> Option<Url> {
     }
 }
 pub fn install(item: &Item, ultra: bool) -> Result<Scene> {
-    let (h, base) = html(item.page.clone())?;
-    let url =
-        download(&base, &h, ultra).context("Нет прямой загрузки. Откройте страницу автора")?;
+    let vs = item.page.host_str() == Some("vsthemes.org");
+    let url = if vs {
+        item.page.clone()
+    } else {
+        let (h, base) = html(item.page.clone())?;
+        download(&base, &h, ultra).context("Нет прямой загрузки. Откройте страницу автора")?
+    };
     let key = ident(&url);
-    let path = |ext: &str| data().join("Store").join(format!("{key}.{ext}"));
-    let target = if let Some(existing) = ["mp4", "pkg", "zip"]
+    let dir = data().join("Store");
+    fs::create_dir_all(&dir)?;
+    let path = |ext: &str| dir.join(format!("{key}.{ext}"));
+    let cached = ["mp4", "pkg", "zip", "webm"]
         .iter()
         .map(|s| path(s))
-        .find(|p| p.is_file())
-    {
+        .find(|p| p.is_file());
+    let fresh = cached.is_none();
+    let target = if let Some(existing) = cached {
         existing
     } else {
-        let (mut f, _) = fetch(url, 1 << 30)?;
+        let temp = tempfile::tempdir_in(&dir)?;
+        let part = temp.path().join("wallpaper.download");
+        if vs {
+            if let Err(e) = crate::versus::visit(&url, Some(&part)) {
+                if part.exists() || !e.to_string().contains("не начал загрузку") {
+                    return Err(e);
+                }
+                crate::versus::visit(&url, Some(&part))?;
+            }
+        } else {
+            let (f, _) = fetch(url, 1 << 30)?;
+            f.persist(&part)?;
+        }
+        let mut f = fs::File::open(&part)?;
+        ensure!(
+            (12..=1 << 30).contains(&f.metadata()?.len()),
+            "Неверный размер обоев"
+        );
         let mut magic = [0; 12];
-        f.rewind()?;
         f.read_exact(&mut magic)?;
+        drop(f);
         let ext = if &magic[4..8] == b"ftyp" {
             "mp4"
         } else if &magic[..4] == b"PK\x03\x04" {
             "zip"
         } else if &magic[4..7] == b"PKG" {
             "pkg"
+        } else if magic.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+            "webm"
         } else {
-            bail!("Источник не отдал MP4, PKG или ZIP. Откройте оригинал")
+            bail!("Источник не отдал видео, PKG или ZIP. Откройте оригинал")
         };
         let out = path(ext);
-        f.persist_noclobber(&out)?;
+        fs::rename(&part, &out)?;
         out
     };
-    let mut scene = package::import(&target)?;
-    scene.name = item.title.clone();
-    scene.validate()?;
-    Ok(scene)
+    let scene = package::import(&target).and_then(|mut s| {
+        s.name = item.title.clone();
+        s.validate()?;
+        Ok(s)
+    });
+    if fresh && scene.is_err() {
+        let _ = fs::remove_file(&target);
+    }
+    scene
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,7 +545,7 @@ mod tests {
         let p = catalog(Url::parse(START[2])?)?;
         ensure!(!catalog(p.next.unwrap())?.items.is_empty());
         let item = &p.items[0];
-        ensure!(cover(item)?.len() == 320 * 180 * 4);
+        ensure!(cover(item)?.len() == 480 * 270 * 4);
         let s = install(item, false)?;
         ensure!(s.layers[0].has_video);
         if let crate::model::Source::File(path) = &s.layers[0].source {
@@ -434,8 +557,33 @@ mod tests {
         }
         let p = catalog(Url::parse(START[3])?)?;
         println!("VSTHEMES {} cards via feed={}", p.items.len(), p.mirror);
-        ensure!(cover(&p.items[0])?.len() == 320 * 180 * 4);
+        ensure!(cover(&p.items[0])?.len() == 480 * 270 * 4);
         ensure!(!catalog(p.next.unwrap())?.items.is_empty());
+        if std::env::var_os("EVERENGINE_VS_TEST").is_some() {
+            ensure!(!p.mirror);
+            let search = catalog(listing(3, 0, "space")?)?;
+            let next = catalog(search.next.context("Нет второй страницы")?)?;
+            println!("Search {} + {} cards", search.items.len(), next.items.len());
+            ensure!(search.items[0].page != next.items[0].page);
+            let motion = catalog(listing(0, 0, "space")?)?;
+            println!("MotionBGs search: {}", motion.items.len());
+            for slug in [
+                "animals/76390-irbis-cat-bird",
+                "nature/76231-melancholy-hour",
+            ] {
+                let mut item = p.items[0].clone();
+                item.page = Url::parse(START[3])?.join(&format!("{slug}.html"))?;
+                let scene = install(&item, true)?;
+                println!(
+                    "Installed {}: {} layers, video={}, pkg={}",
+                    slug,
+                    scene.layers.len(),
+                    scene.layers[0].has_video,
+                    scene.imported
+                );
+                ensure!(scene.imported || scene.layers[0].has_video);
+            }
+        }
         Ok(())
     }
 }

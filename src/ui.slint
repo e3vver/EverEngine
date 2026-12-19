@@ -1,6 +1,6 @@
 import "fonts/Unbounded-400.ttf";
 import "fonts/Unbounded-600.ttf";
-import { ScrollView, AboutSlint, TextEdit, Palette } from "std-widgets.slint";
+import { ComboBox, ScrollView, AboutSlint, TextEdit, Palette } from "std-widgets.slint";
 
 export struct Tile { title:string, image:image, index:int, active:bool, modified:bool }
 export struct Row { title:string, visible:bool, icon:int, index:int }
@@ -179,7 +179,9 @@ export component Engine inherits Window {
     in property<int> shop-number;
     in property<int> shop-source;
     in property<string> shop-info;
-    in-out property<bool> ultra;
+    in-out property<bool> ultra:true;
+    in property<int> shop-category;
+    in-out property<string> shop-query;
     in property<[Row]> layers;
     in property<[Param]> params;
     in property<[Choice]> settings;
@@ -390,8 +392,23 @@ export component Engine inherits Window {
             Select{x:175px;y:0;width:278px;height:37px;options:["Библиотека","Магазин"];current:1;choose(i)=>{if(i==0){root.cmd("page",0);}}}
             Button{x:parent.width - 318px;y:0;width:158px;height:37px;label:"Steam Workshop ↗";clicked=>{root.cmd("workshop",0);}}
             Button{x:parent.width - 151px;y:0;width:151px;height:37px;label:"Открыть папку";icon:@image-url("icons/folder.svg");clicked=>{root.cmd("folder",0);}}
-            Select{x:0;y:57px;width:min(parent.width - 203px,559px);height:36px;options:["Новые","Природа","Космос","VSTHEMES"];current:root.shop-source;choose(i)=>{root.cmd("shop-source",i);}}
-            if root.shop-source!=3:Select{x:parent.width - 180px;y:57px;width:180px;height:36px;options:["HD","До 4K"];current:root.ultra ? 1 : 0;choose(i)=>{root.ultra=i==1;}}
+            Select{x:0;y:57px;width:232px;height:36px;options:["VSTHEMES","MotionBGs"];current:root.shop-source==3 ? 0 : 1;choose(i)=>{root.cmd("shop-source",i==0 ? 3 : 0);}}
+            if root.shop-source==3:ComboBox{x:242px;y:57px;width:170px;height:36px;
+                enabled:!root.shop-busy;model:["Все обои","Аниме","Игры","Девушки","Машины","Графика","Природа","Космос","Музыка","Фэнтези","Города","Животные","Минимализм","Технологии","Мультфильмы","Фильмы","Разные","Мемы"];
+                current-index:root.shop-category;selected(value)=>{root.cmd("shop-category",self.current-index);}
+            }
+            if root.shop-source!=3:ComboBox{x:242px;y:57px;width:141px;height:36px;enabled:!root.shop-busy;
+                model:["Новые","Природа","Космос","Только 4K"];current-index:root.shop-source==4 ? 3 : root.shop-source;
+                selected(value)=>{root.cmd("shop-source",self.current-index==3 ? 4 : self.current-index);}
+            }
+            if root.shop-source!=3:Button{x:393px;y:57px;width:107px;height:36px;label:root.ultra ? "Максимум" : "HD";enabled:!root.shop-busy;clicked=>{root.ultra=!root.ultra;}}
+            Box{x:root.shop-source==3 ? 423px : 510px;y:57px;width:parent.width - self.x - 93px;height:36px;border-radius:9px;
+                border-color:search.has-focus ? #ffffff60 : #ffffff26;
+                if root.shop-query=="":Muted{x:12px;width:parent.width - 22px;height:100%;text:root.shop-source==3 ? "Поиск по VSTHEMES" : "Поиск по MotionBGs";}
+                search:=TextInput{x:12px;y:0;width:parent.width - 46px;height:100%;vertical-alignment:center;single-line:true;color:#f8f8fb;font-size:11px;text<=>root.shop-query;accepted=>{root.cmd("shop-search",0);}}
+                if root.shop-query!="":Button{x:parent.width - 33px;y:3px;height:30px;width:30px;plain:true;label:"×";enabled:!root.shop-busy;clicked=>{root.shop-query="";root.cmd("shop-search",0);}}
+            }
+            Button{x:parent.width - 84px;y:57px;width:84px;height:36px;primary:true;label:"Найти";enabled:!root.shop-busy;clicked=>{root.cmd("shop-search",0);}}
             if root.goods.length>0:ScrollView{
                 x:0;y:110px;width:parent.width;height:parent.height - 165px;
                 content-width:self.visible-width;content-height:ceil(root.goods.length/3)*(card-height + 13px);
@@ -400,6 +417,7 @@ export component Engine inherits Window {
                     width:(parent.width - 32px)/3;height:card-height;x:mod(i,3)*(self.width + 13px);y:floor(i/3)*(self.height + 13px);clip:true;
                     Rectangle{x:1px;y:1px;width:parent.width - 2px;height:parent.height - 62px;background:#1a1b22;
                         Image{source:tile.image;width:100%;height:100%;image-fit:cover;}
+                        if tile.active && root.ultra && root.shop-source!=3:Rectangle{x:10px;y:10px;border-radius:5px;width:39px;height:22px;background:#090a0dba;Label{text:"4K";font-weight:600;font-size:10px;horizontal-alignment:center;}}
                         TouchArea{mouse-cursor:MouseCursor.pointer;clicked=>{root.cmd("shop-open",i);}}
                     }
                     Label{x:13px;y:parent.height - 56px;height:51px;width:parent.width - 141px;wrap:word-wrap;font-size:10.5px;text:tile.title;}
@@ -420,7 +438,7 @@ export component Engine inherits Window {
             Box{x:0;y:60px;width:100%;height:parent.height - 60px;
                 Image{y:45px;width:85px;height:85px;source:@image-url("icons/ever.svg");}
                 Heading{y:146px;height:35px;font-size:24px;text:"EverEngine";}
-                Muted{y:190px;height:22px;text:"1.3.0   ·   Rust   /   Slint   /   Direct3D 11";}
+                Muted{y:190px;height:22px;text:"1.4.0   ·   Rust   /   Slint   /   Direct3D 11";}
                 Label{y:244px;text:"Локальные живые обои и редактор сцен для Windows";}
                 Muted{y:277px;text:"Unbounded   ·   SIL Open Font License 1.1";}
                 Button{y:323px;height:37px;width:204px;label:"GitHub  ·  e3vver";clicked=>{root.cmd("github",0);}}

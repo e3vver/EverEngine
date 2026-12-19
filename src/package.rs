@@ -555,38 +555,91 @@ fn project(path: &Path) -> Result<Scene> {
 fn archive(path: &Path) -> Result<Scene> {
     let mut z = zip::ZipArchive::new(File::open(path)?)?;
     ensure!(z.len() < 10000, "Слишком много файлов в ZIP");
-    let scan = |name: &str| {
-        z.file_names()
-            .find(|f| f.rsplit('/').next() == Some(name) && safe(f))
-            .map(str::to_string)
-    };
-    let mut title = None;
-    let mut item = scan("scene.pkg");
-    let manifest = scan("project.json");
-    if let Some(meta) = manifest {
-        let mut b = vec![];
-        z.by_name(&meta)?.take(JSON_LIMIT + 1).read_to_end(&mut b)?;
-        let m: Value = serde_json::from_slice(&b)?;
-        title = m["title"].as_str().map(str::to_string);
-        if m["type"] == "video" {
-            let field = m["file"].as_str().context("Нет видео")?;
-            ensure!(safe(field), "Недопустимое имя файла");
-            item = Some(format!("{}{field}", &meta[..meta.len() - 12]));
+    let mut files = Vec::new();
+    for index in 0..z.len() {
+        let f = z.by_index_raw(index)?;
+        let key = f.name().replace('\\', "/");
+        if !f.is_file()
+            || f.is_symlink()
+            || !safe(&key)
+            || key.starts_with("__MACOSX/")
+            || f.size() == 0
+        {
+            continue;
+        }
+        let suffix = ext(Path::new(&key));
+        if FORMATS.contains(&suffix.as_str()) && !is_still(Path::new(&key)) && suffix != "zip" {
+            files.push((index, key, f.size()));
         }
     }
-    let key = item.context("Нужен scene.pkg или видеопроект в ZIP")?;
-    let suffix = ext(Path::new(&key));
-    ensure!(
-        FORMATS.contains(&suffix.as_str()) && !matches!(suffix.as_str(), "zip" | "json"),
-        "Неизвестный формат"
-    );
-    let out = cache(path, &key, &suffix)?;
-    if !out.is_file() {
-        let mut zf = z.by_name(&key)?;
-        ensure!(zf.size() <= LIMIT, "ZIP превышает 1 ГиБ");
+    let leaf = |key: &str, name: &str| {
+        key.rsplit('/')
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+    };
+    let mut title = None;
+    let mut selected = None;
+    if let Some((index, key, size)) = files
+        .iter()
+        .filter(|(_, key, size)| leaf(key, "project.json") && *size <= JSON_LIMIT)
+        .min_by_key(|(_, key, _)| key.matches('/').count())
+    {
+        let mut bytes = Vec::with_capacity(*size as usize);
+        z.by_index(*index)?
+            .take(JSON_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if let Ok(doc) =
+            serde_json::from_slice::<Value>(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
+        {
+            title = doc["title"].as_str().map(str::to_string);
+            let name = match doc["type"].as_str() {
+                Some("video") => doc["file"].as_str(),
+                Some("scene") => Some("scene.pkg"),
+                _ => None,
+            };
+            if let Some(field) = name {
+                let field = field.replace('\\', "/");
+                let field = field.strip_prefix("./").unwrap_or(&field);
+                ensure!(safe(field), "Недопустимый путь проекта в ZIP");
+                let wanted = format!("{}{field}", &key[..key.len() - 12]);
+                selected = files.iter().find(|(_, k, _)| {
+                    k.eq_ignore_ascii_case(&wanted) && ext(Path::new(k)) != "json"
+                });
+            }
+        }
+    }
+    let (index, key, size) = selected
+        .or_else(|| {
+            files
+                .iter()
+                .filter(|(_, k, _)| ext(Path::new(k)) != "json")
+                .max_by_key(|(_, k, size)| {
+                    let path = Path::new(k);
+                    let lower = stem(path).to_lowercase();
+                    let preview = ["preview", "thumb", "teaser", "sample", "demo", "превью"]
+                        .iter()
+                        .any(|p| lower.starts_with(p));
+                    let rank = if leaf(k, "scene.pkg") {
+                        4
+                    } else if ext(path) == "pkg" {
+                        3
+                    } else if preview {
+                        1
+                    } else {
+                        2
+                    };
+                    (rank, *size)
+                })
+        })
+        .context("В ZIP нет видео или сцены PKG")?;
+    ensure!(*size <= LIMIT, "Файл в ZIP превышает 1 ГиБ");
+    let suffix = ext(Path::new(key));
+    let out = cache(path, &format!("zip-{index}-{key}"), &suffix)?;
+    if !fs::metadata(&out).is_ok_and(|m| m.len() == *size) {
+        let mut zf = z.by_index(*index)?;
         let mut tmp = tempfile::NamedTempFile::new_in(out.parent().unwrap())?;
-        let len = std::io::copy(&mut zf.by_ref().take(LIMIT + 1), &mut tmp)?;
-        ensure!(len == zf.size(), "Ошибка размера ZIP");
+        let len = std::io::copy(&mut zf.by_ref().take(*size + 1), &mut tmp)?;
+        ensure!(len == *size, "Ошибка размера ZIP");
         tmp.persist(&out)?;
     }
     if suffix == "pkg" {
@@ -841,6 +894,75 @@ pub fn export(scene: &Scene, path: &Path, cover: Option<&[u8]>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
+        let mut archive = zip::ZipWriter::new(File::create(path)?);
+        for (name, data) in entries {
+            archive.start_file(*name, zip::write::SimpleFileOptions::default())?;
+            archive.write_all(data)?;
+        }
+        archive.finish()?;
+        Ok(())
+    }
+    #[test]
+    fn zip_wallpapers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("nested.zip");
+        fixture(
+            &file,
+            &[
+                ("folder/preview.mp4", b"very long preview"),
+                ("folder/Video.MP4", b"film"),
+                ("setup.exe", b"excluded"),
+            ],
+        )?;
+        let scene = import(&file)?;
+        let Source::File(p) = &scene.layers[0].source else {
+            panic!()
+        };
+        assert_eq!(fs::read(p)?, b"film");
+        let file = dir.path().join("with-project.zip");
+        fixture(
+            &file,
+            &[
+                (
+                    "sub/PROJECT.JSON",
+                    br#"{"type":"video","title":"Forest","file":"a.webm"}"#,
+                ),
+                ("sub/A.WEBM", b"webm"),
+                ("b.mp4", b"larger movie"),
+            ],
+        )?;
+        let scene = import(&file)?;
+        assert_eq!(scene.name, "Forest");
+        let Source::File(p) = &scene.layers[0].source else {
+            panic!()
+        };
+        assert_eq!(fs::read(p)?, b"webm");
+        let path = dir.path().join("a.pkg");
+        let original = Scene::preset(3);
+        export(
+            &original,
+            &path,
+            Some(&vec![
+                0;
+                (crate::runtime::PREVIEW_W * crate::runtime::PREVIEW_H * 4)
+                    as usize
+            ]),
+        )?;
+        let file = dir.path().join("pkg.zip");
+        fixture(
+            &file,
+            &[
+                ("deep/SCENE.PKG", &fs::read(path)?),
+                ("teaser.mp4", b"trailer"),
+            ],
+        )?;
+        assert_eq!(import(&file)?, original);
+        let file = dir.path().join("bad.zip");
+        fixture(&file, &[("../bad.mp4", b"broken"), ("helper.exe", b"x")])?;
+        assert!(import(&file).is_err());
+        Ok(())
+    }
     #[test]
     fn bad_paths() {
         for p in [

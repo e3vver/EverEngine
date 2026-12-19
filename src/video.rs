@@ -403,7 +403,15 @@ fn silent_track() -> Result<()> {
             ..Layer::default()
         });
         let p = dir.path().join("audio.pkg");
-        package::export(&scene, &p, Some(&vec![0; 800 * 450 * 4]))?;
+        package::export(
+            &scene,
+            &p,
+            Some(&vec![
+                0;
+                (crate::runtime::PREVIEW_W * crate::runtime::PREVIEW_H * 4)
+                    as usize
+            ]),
+        )?;
         std::fs::remove_file(path)?;
         let doc = package::import(&p)?;
         let l = doc.layers.last().unwrap();

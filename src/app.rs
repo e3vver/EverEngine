@@ -696,8 +696,10 @@ impl App {
                 self.preview(ui, Some(0.), true);
             }
             "pick" => self.pick(ui, idx)?,
-            "workshop" | "shop-open" | "shop-source" | "shop-prev" | "shop-next"
-            | "shop-refresh" | "shop-install" => self.shop.command(ui, k, idx)?,
+            "workshop" | "shop-open" | "shop-source" | "shop-category" | "shop-search"
+            | "shop-prev" | "shop-next" | "shop-refresh" | "shop-install" => {
+                self.shop.command(ui, k, idx)?
+            }
 
             "remove" if idx >= SHADERS.len() && idx < self.lib.scenes.len() => {
                 let current = self.lib.selected;

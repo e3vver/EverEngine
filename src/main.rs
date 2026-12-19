@@ -15,6 +15,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 mod text;
+mod versus;
 mod video;
 use slint::{
     ComponentHandle,

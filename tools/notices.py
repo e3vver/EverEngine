@@ -30,7 +30,9 @@ for p in sorted(packages,key=lambda p:(p["name"],p["version"])):
     if "LicenseRef-Slint" in p["license"]:
         files = [root/"licenses"/"LicenseRef-Slint-Royalty-free-2.0.md"]
     if not files:
-        if p["name"]=="taffy":
+        if p["name"].startswith("webview2-com"):
+            files=[root/"licenses"/"webview2-rs-MIT.txt"]
+        elif p["name"]=="taffy":
             files=[root/"licenses"/"taffy-MIT.txt"]
         elif p["license"]=="BSL-1.0":
             files=[root/"licenses"/"BSL-1.0.txt"]

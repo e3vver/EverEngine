@@ -33,6 +33,7 @@ pub struct Shop {
     generation: Arc<AtomicUsize>,
     tiles: Rc<VecModel<Tile>>,
     source: usize,
+    category: usize,
 }
 impl Default for Shop {
     fn default() -> Self {
@@ -44,7 +45,8 @@ impl Default for Shop {
             rx,
             generation: Arc::default(),
             tiles: Rc::default(),
-            source: 0,
+            source: 3,
+            category: 0,
         }
     }
 }
@@ -99,17 +101,43 @@ impl Shop {
             }
             "shop-source" if i < store::START.len() => {
                 self.source = i;
+                self.category = 0;
+                ui.set_shop_query("".into());
+                self.history.clear();
+            }
+            "shop-category" if i < store::VS_FILTERS.len() => {
+                self.source = 3;
+                self.category = i;
+                ui.set_shop_query("".into());
+                self.history.clear();
+            }
+            "shop-search" => {
+                let text = ui.get_shop_query();
+                let query = text.trim();
+                ensure!(query.chars().count() <= 96, "Слишком длинный запрос");
+                ui.set_shop_query(query.into());
+                if !query.is_empty() {
+                    self.category = 0;
+                    if self.source != 3 {
+                        self.source = 0;
+                    }
+                }
                 self.history.clear();
             }
             _ => {}
         }
         if self.history.is_empty() {
-            self.history.push(Url::parse(store::START[self.source])?);
+            self.history.push(store::listing(
+                self.source,
+                self.category,
+                &ui.get_shop_query(),
+            )?);
         }
         self.clear(ui);
         ui.set_shop_busy(true);
         ui.set_shop_more(false);
         ui.set_shop_source(self.source as i32);
+        ui.set_shop_category(self.category as i32);
         ui.set_shop_number(self.history.len() as i32);
         ui.set_shop_info("Получаю каталог…".into());
         let url = self.history.last().unwrap().clone();
@@ -138,7 +166,7 @@ impl Shop {
                         if p.mirror {
                             "VSTHEMES  ·  Лента Telegram, скачивание с сайта"
                         } else if self.source == 3 {
-                            "VSTHEMES  ·  Оригиналы на сайте"
+                            "VSTHEMES  ·  Оригинал  ·  ZIP распакуется автоматически"
                         } else {
                             "MotionBGs  ·  Видео MP4"
                         }
@@ -150,6 +178,7 @@ impl Shop {
                             .iter()
                             .map(|item| Tile {
                                 title: item.title.as_str().into(),
+                                active: item.uhd,
                                 ..Default::default()
                             })
                             .collect::<Vec<_>>(),
@@ -181,7 +210,7 @@ impl Shop {
                         continue;
                     }
                     if let Some(mut tile) = self.tiles.row_data(j) {
-                        tile.image = crate::app::image(&bytes, 320, 180);
+                        tile.image = crate::app::image(&bytes, 480, 270);
                         self.tiles.set_row_data(j, tile);
                     }
                 }

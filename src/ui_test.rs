@@ -67,8 +67,13 @@ fn ui_snapshots() -> anyhow::Result<()> {
             .collect::<Vec<_>>(),
     )));
     snap("store-layout", &mut app)?;
+    ui.set_shop_source(3);
+    ui.set_shop_query("Космос".into());
+    ui.set_shop_info("VSTHEMES  ·  Оригинал  ·  ZIP распакуется автоматически".into());
+    snap("store-search", &mut app)?;
+    ui.set_shop_query("".into());
     ui.set_page(0);
-    assert_eq!(ui.get_frame().size().width, 800);
+    assert_eq!(ui.get_frame().size().width, crate::runtime::PREVIEW_W);
     let wheel = |dx, dy| {
         ui.window()
             .dispatch_event(platform::WindowEvent::PointerScrolled {
@@ -92,7 +97,7 @@ fn ui_snapshots() -> anyhow::Result<()> {
     assert_eq!(ui.get_frame().size().width, 0);
     app.visibility(&ui, true);
     snap("restored", &mut app)?;
-    assert_eq!(ui.get_frame().size().width, 800);
+    assert_eq!(ui.get_frame().size().width, crate::runtime::PREVIEW_W);
     app.cmd(&ui, "pick", 1)?;
     app.cmd(&ui, "page", 1)?;
     app.cmd(&ui, "particles", 0)?;
@@ -305,7 +310,13 @@ fn ui_snapshots() -> anyhow::Result<()> {
     }
     if std::env::var_os("EVERENGINE_STORE_TEST").is_some() {
         other.set_page(4);
-        again.cmd(&other, "shop-source", 2)?;
+        let live = std::env::var_os("EVERENGINE_VS_TEST").is_some();
+        if live {
+            other.set_shop_query("космос".into());
+            again.cmd(&other, "shop-search", 0)?;
+        } else {
+            again.cmd(&other, "shop-source", 2)?;
+        }
         let start = Instant::now();
         loop {
             platform::update_timers_and_animations();
@@ -323,6 +334,10 @@ fn ui_snapshots() -> anyhow::Result<()> {
             thread::sleep(Duration::from_millis(32));
         }
         println!("Live catalog: {} cards", other.get_goods().row_count());
+        if live {
+            assert!(other.get_shop_more());
+            assert_eq!(other.get_shop_source(), 3);
+        }
         again.cmd(&other, "page", 0)?;
     }
 
