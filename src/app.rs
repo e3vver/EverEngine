@@ -128,6 +128,13 @@ fn settings(p: &Prefs, audio: bool) -> ModelRc<Choice> {
             modes,
         ),
         choice(
+            "pressure",
+            "Нагрузка на GPU",
+            "Авто — пауза, при нехватке VRAM — выгрузка",
+            p.pressure as _,
+            &["Выкл.", "Пауза", "Авто", "Выгружать"],
+        ),
+        choice(
             "battery",
             "От батареи",
             "При отключении питания",
@@ -163,7 +170,9 @@ enum Job {
 pub struct App {
     pub lib: Library,
     editor: Editor,
-    offset: usize,
+    covered: bool,
+    flash: Option<Instant>,
+    drag_pending: Option<(f32, f32)>,
     thumbs: Vec<Image>,
     posters: crate::posters::Queue,
     revision: u64,
@@ -201,8 +210,10 @@ impl App {
         let now = Instant::now();
         ui.set_haze(haze(0.));
         ui.set_playing(true);
-        let mut a = Self {
-            offset: lib.selected / 4 * 4,
+        let a = Self {
+            covered: false,
+            flash: None,
+            drag_pending: None,
             lib,
             editor,
             thumbs,
@@ -222,7 +233,6 @@ impl App {
             error: false,
             save_volume: None,
         };
-        a.offset = a.offset.min(a.lib.scenes.len().saturating_sub(4));
         a.editor.bind(ui);
         a.refresh(ui);
         a.play(ui);
@@ -251,7 +261,7 @@ impl App {
     }
     fn preview(&mut self, ui: &Engine, seek: Option<f32>, reload: bool) {
         self.revision += 1;
-        if !self.visible || ui.get_page() > 1 {
+        if !self.visible || ui.get_page() > 1 || ui.get_covered() {
             self.preview.push(Request::default());
             ui.set_busy(false);
             return;
@@ -268,6 +278,10 @@ impl App {
             prefs: self.lib.prefs.clone(),
             paused: !ui.get_playing(),
             revision: self.revision,
+            focus: self
+                .flash
+                .filter(|_| ui.get_page() == 1)
+                .map(|t| (self.editor.current, t)),
             seek,
         });
     }
@@ -277,8 +291,6 @@ impl App {
             .scenes
             .iter()
             .enumerate()
-            .skip(self.offset)
-            .take(4)
             .map(|(i, s)| Tile {
                 title: s.name.as_str().into(),
                 index: i as i32,
@@ -288,7 +300,7 @@ impl App {
             .collect::<Vec<_>>();
         ui.set_tiles(ModelRc::new(VecModel::from(cards)));
         ui.set_index(self.lib.selected as _);
-        ui.set_offset(self.offset as _);
+
         ui.set_total(self.lib.scenes.len() as _);
     }
     fn refresh(&self, ui: &Engine) {
@@ -334,9 +346,7 @@ impl App {
             self.editor = Editor::new(self.lib.scenes[i].clone());
             self.editor.bind(ui);
         }
-        if i < self.offset || i >= self.offset + 4 {
-            self.offset = i.saturating_sub(3);
-        }
+        ui.set_scroll_goal(0.);
         ui.set_page(0);
         ui.set_seconds(0.);
         ui.set_playing(true);
@@ -521,7 +531,7 @@ impl App {
             self.lib.scenes[i] = s.clone();
             self.thumbs[i] = ui.get_frame();
         }
-        self.offset = self.lib.selected.saturating_sub(3);
+        ui.set_scroll_goal(0.);
         if let Some(b) = &self.last {
             thumbnail(&s, b);
         }
@@ -531,6 +541,14 @@ impl App {
         Ok(())
     }
     pub fn cmd(&mut self, ui: &Engine, k: &str, i: i32) -> Result<()> {
+        self.flush_drag(ui);
+        if k == "layer" {
+            self.flash = Some(Instant::now());
+            ui.set_flash(1.);
+        } else if !matches!(k, "begin" | "begin-drag") {
+            self.flash = None;
+            ui.set_flash(0.);
+        }
         let idx = i.max(0) as usize;
         match k {
             "show" => self.show(ui)?,
@@ -547,18 +565,12 @@ impl App {
                 self.preview(ui, Some(0.), true);
             }
             "pick" => self.pick(ui, idx)?,
-            "turn" => {
-                self.offset = (self.offset as i32 + 4 * i)
-                    .clamp(0, self.lib.scenes.len().saturating_sub(4) as i32)
-                    as _;
-                self.tiles(ui);
-            }
+
             "remove" if self.lib.selected >= 5 => {
                 let j = self.lib.selected;
                 self.lib.scenes.remove(j);
                 self.thumbs.remove(j);
                 self.lib.selected = usize::MAX;
-                self.offset = self.offset.min(self.lib.scenes.len().saturating_sub(4));
                 self.pick(ui, j - 1)?;
                 self.notice(ui, "Убрано из библиотеки. Исходные файлы сохранены.");
             }
@@ -655,9 +667,10 @@ impl App {
                 self.play(ui);
                 self.persist()?;
             }
-            "fps" | "quality" | "fit" | "full" | "max" | "battery" | "reset" => {
+            "pressure" | "fps" | "quality" | "fit" | "full" | "max" | "battery" | "reset" => {
                 let p = &mut self.lib.prefs;
                 match k {
+                    "pressure" => p.pressure = idx.min(3),
                     "fps" => p.fps = idx,
                     "quality" => p.quality = idx,
                     "fit" => p.fit = idx,
@@ -687,7 +700,7 @@ impl App {
                 );
             },
             _ => {
-                if self.editor.cmd(ui, k, i)? {
+                if self.editor.cmd(ui, k, i)? || k == "layer" {
                     self.preview(
                         ui,
                         if matches!(k, "next-key" | "undo" | "redo") {
@@ -720,9 +733,14 @@ impl App {
         }
         self.preview(ui, (k == "seek").then_some(v), false);
     }
-    pub fn drag(&mut self, ui: &Engine, x: f32, y: f32) {
-        self.editor.drag(ui, x, y);
-        self.preview(ui, None, false);
+    pub fn drag(&mut self, _ui: &Engine, x: f32, y: f32) {
+        self.drag_pending = Some((x, y));
+    }
+    fn flush_drag(&mut self, ui: &Engine) {
+        if let Some((x, y)) = self.drag_pending.take() {
+            self.editor.drag(ui, x, y);
+            self.preview(ui, None, false);
+        }
     }
     pub fn rename(&mut self, s: &str) {
         self.editor.scene.name = s.chars().take(100).collect();
@@ -734,6 +752,17 @@ impl App {
         Ok(())
     }
     pub fn tick(&mut self, ui: &Engine) {
+        if let Some(start) = self.flash {
+            let t = start.elapsed().as_secs_f32();
+            ui.set_flash((1. - t).max(0.).powi(2));
+            if t >= 1. {
+                self.flash = None;
+            }
+        }
+        if self.covered != ui.get_covered() {
+            self.covered = ui.get_covered();
+            self.preview(ui, Some(ui.get_seconds()), false);
+        }
         if self.save_volume.is_some_and(|t| Instant::now() >= t)
             && let Err(e) = self.flush_volume()
         {
@@ -785,6 +814,13 @@ impl App {
                     ui.set_frame(Image::default());
                     self.notice(ui, &e);
                 }
+                Report::State(s) if s == "Выгружено · GPU" => {
+                    if ui.get_busy() {
+                        ui.set_busy(false);
+                        ui.set_frame(Image::default());
+                        self.notice(ui, "Предпросмотр остановлен из-за нагрузки на GPU");
+                    }
+                }
                 Report::Thumb(i, p) => {
                     self.thumbs[i] = image(&p, 288, 162);
                     self.tiles(ui);
@@ -813,8 +849,11 @@ impl App {
             if ui.get_playing() {
                 ui.set_seconds(f.seconds % ui.get_span().max(1.));
             }
-            self.last = Some(f.rgba);
+            if !f.focused {
+                self.last = Some(f.rgba);
+            }
         }
+        self.flush_drag(ui);
     }
 }
 fn thumbnail(scene: &Scene, rgba: &[u8]) {

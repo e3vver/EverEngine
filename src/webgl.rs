@@ -42,9 +42,18 @@ float everTime;
 "#;
 const SAMPLE: &str = r#"
 layout(binding=1) uniform texture2D everSource;
+layout(binding=2) uniform texture2D everChroma;
 vec4 everSample(vec2 p) {
     ivec2 dim = textureSize(everSource, 0);
-    return texelFetch(everSource, clamp(ivec2(p * vec2(dim)), ivec2(0), dim - 1), 0);
+    ivec2 pos=clamp(ivec2(p * vec2(dim)),ivec2(0),dim-1);
+    vec4 c=texelFetch(everSource,pos,0);
+    float m=everParams.interaction.w;
+    if(m==0.0 || everParams.layer.z!=1.0)return c;
+    vec2 uv=texelFetch(everChroma,pos/2,0).rg - vec2(128.0/255.0);
+    float y=c.r;
+    if(m<=2.0){y=(y-16.0/255.0)*255.0/219.0;uv*=255.0/224.0;}
+    vec3 rgb=mod(m,2.0)==1.0 ? vec3(1.5748*uv.y,-0.187324*uv.x-0.468124*uv.y,1.8556*uv.x):vec3(1.402*uv.y,-0.344136*uv.x-0.714136*uv.y,1.772*uv.x);
+    return vec4(clamp(vec3(y)+rgb,0.0,1.0),1.0);
 }
 "#;
 fn prepare(input: &str) -> Result<String> {

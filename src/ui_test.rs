@@ -58,6 +58,25 @@ fn ui_snapshots() -> anyhow::Result<()> {
     };
     snap("library", &mut app)?;
     assert_eq!(ui.get_frame().size().width, 800);
+    let wheel = |dx, dy| {
+        ui.window()
+            .dispatch_event(platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(340., 320.),
+                delta_x: dx,
+                delta_y: dy,
+            })
+    };
+    wheel(100., 0.);
+    assert_eq!(ui.get_scroll_goal(), 0.);
+    wheel(0., -140.);
+    snap("scroll-mid", &mut app)?;
+    assert!(ui.get_scroll_pos() > 100. && !ui.get_covered());
+    wheel(0., -350.);
+    snap("grid", &mut app)?;
+    assert!(ui.get_covered());
+    wheel(0., 550.);
+    snap("scroll-restored", &mut app)?;
+    assert_eq!(ui.get_scroll_pos(), 0.);
     app.visibility(&ui, false);
     assert_eq!(ui.get_frame().size().width, 0);
     app.visibility(&ui, true);
@@ -70,6 +89,15 @@ fn ui_snapshots() -> anyhow::Result<()> {
     app.change(&ui, "amount", 325.);
     app.change(&ui, "speed", 0.55);
     snap("editor", &mut app)?;
+    app.cmd(&ui, "layer", 2)?;
+    snap("highlight", &mut app)?;
+    assert!(ui.get_flash() > 0.);
+    app.cmd(&ui, "begin-drag", 0)?;
+    for i in 0..500 {
+        app.drag(&ui, i as f32 / 50., 4.);
+    }
+    app.tick(&ui);
+    app.cmd(&ui, "undo", 0)?;
     app.cmd(&ui, "shader", 0)?;
     app.cmd(&ui, "example", 0)?;
     snap("webgl", &mut app)?;
@@ -150,6 +178,23 @@ fn ui_snapshots() -> anyhow::Result<()> {
             }
         }
     }
+    let tiles = ui.get_tiles();
+    let many: Vec<_> = (0..101)
+        .map(|i| {
+            let mut t = tiles.row_data(i % 5).unwrap();
+            t.index = i as i32;
+            t.title = format!("Обои {}", i + 1).into();
+            t
+        })
+        .collect();
+    ui.set_tiles(slint::ModelRc::new(slint::VecModel::from(many)));
+    ui.set_total(101);
+    wheel(0., -10000.);
+    snap("grid-end", &mut app)?;
+    assert!(ui.get_covered() && ui.get_scroll_pos() > 2500.);
+    wheel(0., 10000.);
+    snap("grid-start", &mut app)?;
+    assert_eq!(ui.get_scroll_pos(), 0.);
     app.visibility(&ui, false);
     ui.hide()?;
     Ok(())

@@ -357,6 +357,7 @@ pub struct Prefs {
     pub battery: Behavior,
     pub fit: usize,
     pub quality: usize,
+    pub pressure: usize,
     pub sound: Sound,
 }
 impl Default for Prefs {
@@ -368,6 +369,7 @@ impl Default for Prefs {
             battery: Behavior::Pause,
             fit: 0,
             quality: 0,
+            pressure: 2,
             sound: Sound::default(),
         }
     }

@@ -20,6 +20,7 @@ use windows::Win32::{Media::MediaFoundation::*, System::Com::*};
 pub struct Frame {
     pub rgba: Vec<u8>,
     pub seconds: f32,
+    pub focused: bool,
     pub revision: u64,
 }
 #[derive(Clone, Default)]
@@ -29,6 +30,7 @@ pub struct Request {
     pub paused: bool,
     pub revision: u64,
     pub seek: Option<f32>,
+    pub focus: Option<(usize, Instant)>,
 }
 pub enum Report {
     Error(String),
@@ -92,7 +94,7 @@ struct Player {
     fit: usize,
 }
 impl Player {
-    fn new(preview: bool, s: &Scene, p: &Prefs) -> Result<Self> {
+    fn new(preview: bool, s: &Scene, p: &Prefs, start: f32) -> Result<Self> {
         let desktop = if preview {
             None
         } else {
@@ -111,13 +113,13 @@ impl Player {
         } else {
             (PREVIEW_W, PREVIEW_H)
         };
-        let r = Renderer::new(desktop.as_ref().map(|d| d.window), w, h, s)?;
+        let r = Renderer::new_at(desktop.as_ref().map(|d| d.window), w, h, s, start)?;
         Ok(Self {
             r,
             desktop,
             paused: false,
             shown: false,
-            seconds: 0.,
+            seconds: start,
             updated: Instant::now(),
             first: true,
             fit: p.fit,
@@ -132,7 +134,7 @@ impl Player {
             self.r.pause(true);
             self.paused = true;
         }
-        if self.paused && !self.first {
+        if self.paused && !self.first && self.r.focus.is_none() {
             return Ok(false);
         }
         let now = Instant::now();
@@ -150,6 +152,7 @@ impl Player {
             }
         } else {
             *frame.lock().unwrap() = Some(Frame {
+                focused: self.r.focus.is_some(),
                 rgba: self.r.pixels()?,
                 seconds: self.seconds,
                 revision: rev,
@@ -196,6 +199,10 @@ fn run(
     let mut video = 0u64;
     let mut presets = false;
     let mut pending = None;
+    let mut watch = None;
+    let mut frozen = false;
+    let mut resume = None;
+    let mut pressure = Behavior::Continue;
     while !QUIT.load(Ordering::Relaxed) {
         if !preview {
             desktop::pump();
@@ -221,7 +228,14 @@ fn run(
         let mut changed = false;
         if let Some(n) = next {
             changed = true;
-            if n.scene.is_none() || req.prefs.quality != n.prefs.quality {
+            if n.scene != req.scene {
+                resume = None;
+            }
+            if n.scene.is_none()
+                || req.prefs.quality != n.prefs.quality
+                || (frozen && n.scene != req.scene)
+            {
+                frozen = false;
                 player = None;
             }
             req = n;
@@ -229,6 +243,7 @@ fn run(
             check = due;
         }
         let Some(scene) = &req.scene else {
+            watch = None;
             status.clear();
             continue;
         };
@@ -255,13 +270,33 @@ fn run(
             } else {
                 desktop::behavior(&req.prefs, req.paused)
             };
+            if req.prefs.pressure != 0 {
+                pressure = watch
+                    .get_or_insert_with(crate::pressure::Watch::shared)
+                    .mode(req.prefs.pressure);
+                if preview && pressure != Behavior::Continue {
+                    pressure = Behavior::Unload;
+                }
+                mode = Behavior::at(mode.index().max(pressure.index()));
+                if mode != Behavior::Continue {
+                    volume = 0.;
+                }
+            } else {
+                watch = None;
+                pressure = Behavior::Continue;
+            }
             if mode == Behavior::Unload
                 || player
                     .as_ref()
                     .and_then(|p| p.desktop.as_ref())
                     .is_some_and(|d| !d.valid())
             {
-                player = None;
+                if let Some(p) = player.take()
+                    && p.r.scene == *scene
+                {
+                    resume = Some(p.seconds);
+                }
+                frozen = false;
             }
             check = Instant::now() + Duration::from_millis(330);
         }
@@ -269,12 +304,40 @@ fn run(
             if mode == Behavior::Unload {
                 return Ok(());
             }
+            if !preview
+                && mode == Behavior::Pause
+                && let Some(p) = &mut player
+                && p.shown
+                && p.r.scene == *scene
+            {
+                if !frozen {
+                    p.r.freeze();
+                    frozen = true;
+                }
+                due = Instant::now() + Duration::from_millis(250);
+                return Ok(());
+            }
             if player.is_none() {
-                player = Some(Player::new(preview, scene, &req.prefs)?);
+                player = Some(Player::new(
+                    preview,
+                    scene,
+                    &req.prefs,
+                    resume.take().unwrap_or_default(),
+                )?);
                 due = Instant::now();
             }
             let p = player.as_mut().unwrap();
+            if frozen {
+                p.r.load_at(scene, p.seconds)?;
+                p.updated = Instant::now();
+                p.first = true;
+                frozen = false;
+            }
             if changed {
+                if preview {
+                    p.r.focus = req.focus;
+                    p.first = true;
+                }
                 let different = p.r.scene != *scene;
                 if different && !preview {
                     p.seconds = 0.;
@@ -311,7 +374,7 @@ fn run(
                 if due + 2 * t < Instant::now() {
                     due = Instant::now() + t;
                 }
-                if (p.paused || p.r.idle()) && !p.first {
+                if (p.paused || p.r.idle()) && !p.first && p.r.focus.is_none() {
                     due = Instant::now() + Duration::from_millis(250);
                 }
             }
@@ -324,12 +387,14 @@ fn run(
             continue;
         }
         let label = match mode {
+            Behavior::Pause if pressure == Behavior::Pause => "Пауза · GPU",
+            Behavior::Unload if pressure == Behavior::Unload => "Выгружено · GPU",
             Behavior::Pause => "Пауза",
             Behavior::Unload => "Выгружено",
             Behavior::Continue if player.as_ref().is_some_and(|p| p.r.converted) => "Через FFmpeg",
             _ => "Воспроизведение",
         };
-        if status != label {
+        if status != label || (changed && preview && mode == Behavior::Unload) {
             status = label.into();
             let _ = tx.send(Report::State(status.clone()));
         }
@@ -344,7 +409,7 @@ fn run(
             }
             marker = Instant::now();
         }
-        let wait = if mode == Behavior::Unload {
+        let wait = if mode == Behavior::Unload || frozen {
             Duration::from_millis(250)
         } else {
             due.saturating_duration_since(Instant::now())
@@ -381,6 +446,10 @@ pub fn benchmark() -> Result<()> {
         thread::sleep(Duration::from_secs(90));
         return Ok(());
     };
+    let test_pause = std::env::args_os()
+        .nth(3)
+        .is_some_and(|s| s == "--freeze-test");
+    let mut frozen = false;
     let mut r = Renderer::new(None, 1920, 1080, &scene)?;
     let start = Instant::now();
     let mut mark = start;
@@ -388,16 +457,32 @@ pub fn benchmark() -> Result<()> {
     let step = Duration::from_secs_f64(1. / config.prefs.hz() as f64);
     let mut frames = 0u64;
     while start.elapsed().as_secs() < 90 {
-        if r.draw(start.elapsed().as_secs_f32(), 0)? {
+        let elapsed = start.elapsed().as_secs_f32();
+        let pause = test_pause && (5.0..10.0).contains(&elapsed);
+        if pause != frozen {
+            if pause {
+                r.freeze();
+            } else {
+                r.load_at(&scene, 5.)?;
+            }
+            frozen = pause;
+        }
+        let t = if test_pause && elapsed >= 10. {
+            elapsed - 5.
+        } else {
+            elapsed
+        };
+        if !frozen && r.draw(t, 0)? {
             r.flush();
             frames += 1;
         }
         if mark.elapsed() >= Duration::from_secs(1) {
             writeln!(
                 metrics,
-                "{:.4},{frames},{},0",
+                "{:.4},{frames},{},{}",
                 start.elapsed().as_secs_f64(),
-                r.movie_frames
+                r.movie_frames,
+                u8::from(frozen)
             )?;
             mark = Instant::now();
         }

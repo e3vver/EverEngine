@@ -114,6 +114,7 @@ impl Movie {
             let cb: IMFMediaEngineNotify = Notify.into();
             attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &cb)?;
             attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &manager)?;
+            attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
             attrs.SetUINT32(
                 &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
                 DXGI_FORMAT_B8G8R8A8_UNORM.0 as _,
@@ -121,7 +122,7 @@ impl Movie {
             let factory: IMFMediaEngineClassFactory =
                 CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
             let mut movie = Self {
-                engine: factory.CreateInstance(0, &attrs)?,
+                engine: factory.CreateInstance(MF_MEDIA_ENGINE_REAL_TIME_MODE.0 as u32, &attrs)?,
                 w: 0,
                 h: 0,
                 converted,

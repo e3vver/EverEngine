@@ -217,7 +217,9 @@ impl Editor {
         l.x = (self.origin[0] + x).clamp(-100., 100.);
         l.y = (self.origin[1] + y).clamp(-100., 100.);
         self.record(ui);
-        self.sliders(ui);
+        if self.tab == 1 {
+            self.sliders(ui);
+        }
     }
     fn record(&mut self, ui: &Engine) {
         let l = &mut self.scene.layers[self.current];

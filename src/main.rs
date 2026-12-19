@@ -6,8 +6,10 @@ mod model;
 mod motion;
 mod package;
 mod posters;
+mod pressure;
 mod render;
 mod runtime;
+mod stream;
 #[cfg(test)]
 mod tests;
 mod text;

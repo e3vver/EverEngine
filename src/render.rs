@@ -1,6 +1,7 @@
 use crate::{
     model::*,
     package::{self, Asset},
+    stream::Decoder,
     video::Movie,
 };
 use anyhow::{Context, Result, ensure};
@@ -39,9 +40,10 @@ use windows::{
 struct Texture {
     surface: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
+    uv: Option<ID3D11ShaderResourceView>,
     crop: [f32; 2],
     aspect: f32,
-    movie: Option<Movie>,
+    movie: Option<Decoder>,
     ready: bool,
 }
 fn minute() -> u64 {
@@ -52,18 +54,22 @@ fn minute() -> u64 {
         / 60
 }
 impl Texture {
-    fn new(device: &ID3D11Device, asset: Asset, target: [u32; 2]) -> Result<Self> {
+    fn new(device: &ID3D11Device, asset: Asset, target: [u32; 2], start: f32) -> Result<Self> {
         let mut movie = None;
         let mut init = None;
         let (w, h, fmt, crop) = match &asset {
             Asset::Movie(p) => {
-                let mut m = Movie::open(device, p)?;
-                let k = (target[0] as f32 / m.w as f32).max(target[1] as f32 / m.h as f32);
-                if k < 1. {
-                    m.w = ((m.w as f32 * k).round() as u32).max(2).next_multiple_of(2);
-                    m.h = ((m.h as f32 * k).round() as u32).max(2).next_multiple_of(2);
-                }
-                let size = (m.w, m.h, DXGI_FORMAT_B8G8R8A8_UNORM, [1., 1.]);
+                let (m, mw, mh) = Decoder::open(device, p, target, start)?;
+                let size = (
+                    mw,
+                    mh,
+                    if matches!(m, Decoder::Direct(_)) {
+                        DXGI_FORMAT_NV12
+                    } else {
+                        DXGI_FORMAT_B8G8R8A8_UNORM
+                    },
+                    [1., 1.],
+                );
                 movie = Some(m);
                 size
             }
@@ -101,7 +107,7 @@ impl Texture {
                 Quality: 0,
             },
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32
-                | if movie.is_some() {
+                | if movie.is_some() && fmt != DXGI_FORMAT_NV12 {
                     D3D11_BIND_RENDER_TARGET.0 as u32
                 } else {
                     0
@@ -117,8 +123,29 @@ impl Texture {
             )?;
             let surface = surface.unwrap();
             let mut view = None;
-            device.CreateShaderResourceView(&surface, None, Some(&mut view))?;
+            let mut uv = None;
+            if fmt == DXGI_FORMAT_NV12 {
+                for (format, slot) in [
+                    (DXGI_FORMAT_R8_UNORM, &mut view),
+                    (DXGI_FORMAT_R8G8_UNORM, &mut uv),
+                ] {
+                    let info = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: 1,
+                            },
+                        },
+                    };
+                    device.CreateShaderResourceView(&surface, Some(&info), Some(slot))?;
+                }
+            } else {
+                device.CreateShaderResourceView(&surface, None, Some(&mut view))?;
+            }
             Ok(Self {
+                uv,
                 surface,
                 view: view.unwrap(),
                 crop,
@@ -152,6 +179,7 @@ pub struct Renderer {
     cursor: [f32; 2],
     interactive: bool,
     pub scene: Scene,
+    pub focus: Option<(usize, Instant)>,
     pub w: u32,
     pub h: u32,
     pub converted: bool,
@@ -166,6 +194,9 @@ pub struct Renderer {
 }
 impl Renderer {
     pub fn new(hwnd: Option<HWND>, w: u32, h: u32, scene: &Scene) -> Result<Self> {
+        Self::new_at(hwnd, w, h, scene, 0.)
+    }
+    pub fn new_at(hwnd: Option<HWND>, w: u32, h: u32, scene: &Scene, start: f32) -> Result<Self> {
         unsafe {
             let mut device = None;
             let mut ctx = None;
@@ -223,12 +254,11 @@ impl Renderer {
             let ctx = ctx.unwrap();
             let multi: ID3D11Multithread = ctx.cast()?;
             let _ = multi.SetMultithreadProtected(true);
-            let mut stage = None;
             let target: ID3D11Texture2D = if let Some(chain) = &swap {
                 chain.GetBuffer(0)?
             } else {
                 let mut tex = None;
-                let mut td = D3D11_TEXTURE2D_DESC {
+                let td = D3D11_TEXTURE2D_DESC {
                     Width: w,
                     Height: h,
                     Format: format,
@@ -239,10 +269,6 @@ impl Renderer {
                     ..Default::default()
                 };
                 dev.CreateTexture2D(&td, None, Some(&mut tex))?;
-                td.BindFlags = 0;
-                td.Usage = D3D11_USAGE_STAGING;
-                td.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
-                dev.CreateTexture2D(&td, None, Some(&mut stage))?;
                 tex.unwrap()
             };
             let mut rtv = None;
@@ -313,7 +339,7 @@ impl Renderer {
                 ctx,
                 swap,
                 target,
-                stage,
+                stage: None,
                 constants: constants.unwrap(),
                 textures: vec![],
                 audio: HashMap::new(),
@@ -322,6 +348,7 @@ impl Renderer {
                 cursor: [0.; 2],
                 interactive: false,
                 scene: scene.clone(),
+                focus: None,
                 w,
                 h,
                 converted: false,
@@ -334,12 +361,31 @@ impl Renderer {
                 animated: true,
                 load: Instant::now(),
             };
-            r.update(scene)?;
+            r.load_at(scene, start)?;
             Ok(r)
         }
     }
     pub fn update(&mut self, scene: &Scene) -> Result<()> {
+        self.load_at(scene, 0.)
+    }
+    pub fn load_at(&mut self, scene: &Scene, start: f32) -> Result<()> {
         scene.validate()?;
+        if self.textures.len() == scene.layers.len()
+            && self.scene.layers.iter().zip(&scene.layers).all(|(a, b)| {
+                a.source == b.source
+                    && a.visible == b.visible
+                    && a.glsl == b.glsl
+                    && a.glsl_enabled == b.glsl_enabled
+                    && a.speed == b.speed
+                    && a.motion == b.motion
+                    && a.effect == b.effect
+                    && a.keys.is_empty() == b.keys.is_empty()
+            })
+        {
+            self.scene.clone_from(scene);
+            self.dirty = true;
+            return Ok(());
+        }
         self.shaders.retain(|f, _| {
             scene
                 .layers
@@ -395,7 +441,7 @@ impl Renderer {
                                     matches!(asset, Asset::Pixels { .. }),
                                     "Нет пикселей маски"
                                 );
-                                Texture::new(&self.device, asset, [self.w, self.h])?
+                                Texture::new(&self.device, asset, [self.w, self.h], 0.)?
                             };
                             let mut desc = D3D11_TEXTURE2D_DESC::default();
                             unsafe {
@@ -438,21 +484,26 @@ impl Renderer {
                         s => package::asset(s).with_context(|| l.name.clone())?,
                     };
                     tex = Some(
-                        Texture::new(&self.device, data, [self.w, self.h])
-                            .with_context(|| l.name.clone())?,
+                        Texture::new(
+                            &self.device,
+                            data,
+                            [self.w, self.h],
+                            start * l.speed.clamp(0.25, 4.),
+                        )
+                        .with_context(|| l.name.clone())?,
                     );
                 }
-                if let Some(t) = &tex {
+                if let Some(t) = &mut tex {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe {
                         t.surface.GetDesc(&mut desc);
                     }
                     memory += desc.Width as u64 * desc.Height as u64 * 4;
                     ensure!(memory <= 1024 * 1024 * 1024, "Слишком много текстур");
-                    if let Some(m) = &t.movie {
+                    if let Some(m) = &mut t.movie {
                         videos += 1;
                         ensure!(videos <= 4, "Лимит в четыре видеослоя");
-                        self.converted |= m.converted;
+                        self.converted |= matches!(m,Decoder::Standard(m) if m.converted);
                         m.speed(l.speed);
                     }
                 }
@@ -486,6 +537,20 @@ impl Renderer {
         self.load = Instant::now();
         Ok(())
     }
+    pub fn freeze(&mut self) {
+        self.textures.clear();
+        self.views.clear();
+        self.masks.clear();
+        self.shaders.clear();
+        self.audio.clear();
+        unsafe {
+            self.ctx.PSSetShader(&self.base, None);
+            self.ctx.Flush();
+            if let Ok(device) = self.device.cast::<IDXGIDevice3>() {
+                device.Trim();
+            }
+        }
+    }
     pub fn volume(&mut self, level: f32) -> Result<()> {
         for (i, (t, l)) in self.textures.iter_mut().zip(&self.scene.layers).enumerate() {
             let gain = level * l.volume.min(100) as f32 / 100.;
@@ -507,17 +572,17 @@ impl Renderer {
         }
         Ok(())
     }
-    pub fn pause(&self, p: bool) {
-        for t in self.textures.iter().flatten() {
-            if let Some(m) = &t.movie {
+    pub fn pause(&mut self, p: bool) {
+        for t in self.textures.iter_mut().flatten() {
+            if let Some(m) = &mut t.movie {
                 m.pause(p);
             }
         }
     }
     pub fn seek(&mut self, t: f32) {
         self.dirty = true;
-        for tex in self.textures.iter().flatten() {
-            if let Some(m) = &tex.movie {
+        for tex in self.textures.iter_mut().flatten() {
+            if let Some(m) = &mut tex.movie {
                 m.seek(t);
             }
         }
@@ -527,7 +592,16 @@ impl Renderer {
     }
     pub fn draw(&mut self, seconds: f32, fit: usize) -> Result<bool> {
         let now = minute();
-        let mut changed = self.dirty;
+        let mut changed = self.dirty || self.focus.is_some();
+        let mut pulse = None;
+        if let Some((index, start)) = self.focus {
+            let t = start.elapsed().as_secs_f32();
+            if t >= 1. {
+                self.focus = None;
+            } else {
+                pulse = Some((index, (1. - t).powi(2)));
+            }
+        }
         let mut any_waiting = false;
         for (i, t) in self.textures.iter_mut().enumerate() {
             if let Some(tex) = t {
@@ -543,7 +617,7 @@ impl Renderer {
                 } else if now != self.stamp
                     && let Source::Clock(s) = self.scene.layers[i].source
                 {
-                    *tex = Texture::new(&self.device, crate::text::clock(s), [self.w, self.h])?;
+                    *tex = Texture::new(&self.device, crate::text::clock(s), [self.w, self.h], 0.)?;
                     changed = true;
                 }
             }
@@ -611,6 +685,9 @@ impl Renderer {
                 ];
                 let mut params = [0f32; UNIFORMS];
                 params[24] = l.motion.passes.len() as f32;
+                if let Some(Decoder::Direct(s)) = tex.as_ref().and_then(|t| t.movie.as_ref()) {
+                    params[27] = s.matrix;
+                }
                 params[25] = px;
                 params[26] = py;
                 for (p, chunk) in l
@@ -626,7 +703,7 @@ impl Renderer {
                     chunk[param] *= p.gain;
                 }
                 if !l.motion.passes.is_empty() {
-                    self.ctx.PSSetShaderResources(2, Some(&self.views[i]));
+                    self.ctx.PSSetShaderResources(3, Some(&self.views[i]));
                 }
                 if let Some(e) = &l.motion.emitter {
                     if e.follow {
@@ -685,15 +762,25 @@ impl Renderer {
                     l.spread,
                     self.h as f32,
                 ]);
+                if let Some((selected, level)) = pulse {
+                    if selected == i {
+                        params[12] += level * 0.35;
+                        params[13] += level * 0.65;
+                        params[14] += level;
+                        params[5] = (params[5] + 0.45 * level).min(1.);
+                    } else {
+                        params[5] *= 1. - 0.65 * level;
+                    }
+                }
                 self.ctx
                     .UpdateSubresource(&self.constants, 0, None, params.as_ptr().cast(), 0, 0);
                 if let Some(t) = tex {
                     self.ctx.PSSetShaderResources(
                         0,
-                        Some(&[Some(t.view.clone()), Some(t.view.clone())]),
+                        Some(&[Some(t.view.clone()), Some(t.view.clone()), t.uv.clone()]),
                     );
                 } else if l.glsl_enabled {
-                    self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+                    self.ctx.PSSetShaderResources(0, Some(&[None, None, None]));
                 }
                 if kind == 2. {
                     self.ctx.DrawInstanced(4, l.amount as u32, 0, 0);
@@ -701,9 +788,9 @@ impl Renderer {
                     self.ctx.Draw(4, 0);
                 }
             }
-            self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+            self.ctx.PSSetShaderResources(0, Some(&[None, None, None]));
             if !self.masks.is_empty() {
-                self.ctx.PSSetShaderResources(2, Some(&[const { None }; 8]));
+                self.ctx.PSSetShaderResources(3, Some(&[const { None }; 8]));
             }
             if let Some(s) = &self.swap {
                 s.Present(0, DXGI_PRESENT(0)).ok()?;
@@ -716,7 +803,18 @@ impl Renderer {
             self.ctx.Flush();
         }
     }
-    pub fn pixels(&self) -> Result<Vec<u8>> {
+    pub fn pixels(&mut self) -> Result<Vec<u8>> {
+        if self.stage.is_none() {
+            unsafe {
+                let mut td = D3D11_TEXTURE2D_DESC::default();
+                self.target.GetDesc(&mut td);
+                td.BindFlags = 0;
+                td.Usage = D3D11_USAGE_STAGING;
+                td.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+                self.device
+                    .CreateTexture2D(&td, None, Some(&mut self.stage))?;
+            }
+        }
         let stage = self.stage.as_ref().context("Нет буфера кадра")?;
         unsafe {
             self.ctx.CopyResource(stage, &self.target);

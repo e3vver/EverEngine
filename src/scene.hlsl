@@ -13,7 +13,8 @@ cbuffer Params : register(b0) {
     float2 fade; float2 oscillation;
     float4 colorFrom; float4 colorTo;
 };
-Texture2D masks[8]:register(t2);
+Texture2D masks[8]:register(t3);
+Texture2D planeUV:register(t2);
 Texture2D source : register(t0);
 SamplerState linearClamp : register(s0);
 
@@ -242,6 +243,15 @@ void animate(inout float2 uv,float t,inout float opacity,inout float2 chroma,ino
         }
     }
 }
+float4 media(float2 uv){
+    float4 color=source.SampleLevel(linearClamp,uv,0);
+    if(spawn==0)return color;
+    float2 chroma=planeUV.SampleLevel(linearClamp,uv,0).rg - 128./255.;
+    float y=color.r;
+    if(spawn<=2.){y=(y-16./255.)*255./219.;chroma*=255./224.;}
+    float3 rgb=fmod(spawn,2.)==1.?float3(1.5748*chroma.y,-.187324*chroma.x-.468124*chroma.y,1.8556*chroma.x):float3(1.402*chroma.y,-.344136*chroma.x-.714136*chroma.y,1.772*chroma.x);
+    return float4(saturate(y+rgb),1.);
+}
 float4 pixel(Varying i) : SV_Target {
     float2 uv=i.uv;
     float t=seconds*speed;
@@ -281,11 +291,11 @@ float4 pixel(Varying i) : SV_Target {
             else col.rgb=clouds(p,t);
             col.rgb+=(hash2(i.position.xy)-.5)*.009;
         }else{
-            col=source.Sample(linearClamp,uv*crop);
+            col=media(uv*crop);
             if(effect==3)chroma.x+=.015*strength*sin(t*2.);
             [branch]if(any(abs(chroma)>.00001)){
-                col.r=source.SampleLevel(linearClamp,(uv+chroma)*crop,0).r;
-                col.b=source.SampleLevel(linearClamp,(uv-chroma)*crop,0).b;
+                col.r=media((uv+chroma)*crop).r;
+                col.b=media((uv-chroma)*crop).b;
             }
         }
         col.a*=opacity;
