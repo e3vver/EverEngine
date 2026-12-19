@@ -1,0 +1,738 @@
+use crate::{
+    model::*,
+    package::{self, Asset},
+    video::Movie,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+const UNIFORMS: usize = 116;
+fn pointer() -> [f32; 2] {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::*};
+    unsafe {
+        let mut p = POINT::default();
+        if GetCursorPos(&mut p).is_err() {
+            return [0.; 2];
+        }
+        let x = (p.x - GetSystemMetrics(SM_XVIRTUALSCREEN)) as f32
+            / GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as f32;
+        let y = (p.y - GetSystemMetrics(SM_YVIRTUALSCREEN)) as f32
+            / GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as f32;
+        [x - 0.5, y - 0.5]
+    }
+}
+use windows::{
+    Win32::{
+        Foundation::{HMODULE, HWND},
+        Graphics::{
+            Direct3D::*,
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+    },
+    core::Interface,
+};
+
+struct Texture {
+    surface: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
+    crop: [f32; 2],
+    aspect: f32,
+    movie: Option<Movie>,
+    ready: bool,
+}
+fn minute() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 60
+}
+impl Texture {
+    fn new(device: &ID3D11Device, asset: Asset, target: [u32; 2]) -> Result<Self> {
+        let mut movie = None;
+        let mut init = None;
+        let (w, h, fmt, crop) = match &asset {
+            Asset::Movie(p) => {
+                let mut m = Movie::open(device, p)?;
+                let k = (target[0] as f32 / m.w as f32).max(target[1] as f32 / m.h as f32);
+                if k < 1. {
+                    m.w = ((m.w as f32 * k).round() as u32).max(2).next_multiple_of(2);
+                    m.h = ((m.h as f32 * k).round() as u32).max(2).next_multiple_of(2);
+                }
+                let size = (m.w, m.h, DXGI_FORMAT_B8G8R8A8_UNORM, [1., 1.]);
+                movie = Some(m);
+                size
+            }
+            Asset::Pixels {
+                width: w,
+                height: h,
+                format,
+                bytes,
+                crop,
+            } => {
+                let (fmt, pitch) = match format {
+                    4 => (DXGI_FORMAT_BC2_UNORM, w.div_ceil(4) * 16),
+                    6 => (DXGI_FORMAT_BC3_UNORM, w.div_ceil(4) * 16),
+                    7 => (DXGI_FORMAT_BC1_UNORM, w.div_ceil(4) * 8),
+                    8 => (DXGI_FORMAT_R8G8_UNORM, w * 2),
+                    9 => (DXGI_FORMAT_R8_UNORM, *w),
+                    _ => (DXGI_FORMAT_R8G8B8A8_UNORM, w * 4),
+                };
+                init = Some(D3D11_SUBRESOURCE_DATA {
+                    pSysMem: bytes.as_ptr().cast(),
+                    SysMemPitch: pitch,
+                    SysMemSlicePitch: 0,
+                });
+                (*w, *h, fmt, *crop)
+            }
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32
+                | if movie.is_some() {
+                    D3D11_BIND_RENDER_TARGET.0 as u32
+                } else {
+                    0
+                },
+            ..Default::default()
+        };
+        unsafe {
+            let mut surface = None;
+            device.CreateTexture2D(
+                &desc,
+                init.as_ref().map(std::ptr::from_ref),
+                Some(&mut surface),
+            )?;
+            let surface = surface.unwrap();
+            let mut view = None;
+            device.CreateShaderResourceView(&surface, None, Some(&mut view))?;
+            Ok(Self {
+                surface,
+                view: view.unwrap(),
+                crop,
+                aspect: w as f32 / h as f32,
+                ready: movie.is_none(),
+                movie,
+            })
+        }
+    }
+}
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.textures.clear();
+        unsafe {
+            self.ctx.ClearState();
+            self.ctx.Flush();
+        }
+    }
+}
+pub struct Renderer {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    swap: Option<IDXGISwapChain>,
+    target: ID3D11Texture2D,
+    stage: Option<ID3D11Texture2D>,
+    constants: ID3D11Buffer,
+    textures: Vec<Option<Texture>>,
+    audio: HashMap<usize, Movie>,
+    masks: HashMap<(PathBuf, String), Texture>,
+    views: Vec<[Option<ID3D11ShaderResourceView>; 8]>,
+    cursor: [f32; 2],
+    interactive: bool,
+    pub scene: Scene,
+    pub w: u32,
+    pub h: u32,
+    pub converted: bool,
+    pub movie_frames: u64,
+    base: ID3D11PixelShader,
+    shaders: std::collections::HashMap<String, ID3D11PixelShader>,
+    rtv: ID3D11RenderTargetView,
+    stamp: u64,
+    dirty: bool,
+    animated: bool,
+    load: Instant,
+}
+impl Renderer {
+    pub fn new(hwnd: Option<HWND>, w: u32, h: u32, scene: &Scene) -> Result<Self> {
+        unsafe {
+            let mut device = None;
+            let mut ctx = None;
+            let mut swap = None;
+            let samples = DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            };
+            let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            let desc = DXGI_SWAP_CHAIN_DESC {
+                BufferDesc: DXGI_MODE_DESC {
+                    Width: w,
+                    Height: h,
+                    Format: format,
+                    ..Default::default()
+                },
+                SampleDesc: samples,
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                OutputWindow: hwnd.unwrap_or_default(),
+                Windowed: true.into(),
+                SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+                ..Default::default()
+            };
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+            let levels = [D3D_FEATURE_LEVEL_11_0];
+            if hwnd.is_some() {
+                D3D11CreateDeviceAndSwapChain(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    flags,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&desc),
+                    Some(&mut swap),
+                    Some(&mut device),
+                    None,
+                    Some(&mut ctx),
+                )?;
+            } else {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    flags,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut ctx),
+                )?;
+            }
+            let dev = device.unwrap();
+            let ctx = ctx.unwrap();
+            let multi: ID3D11Multithread = ctx.cast()?;
+            let _ = multi.SetMultithreadProtected(true);
+            let mut stage = None;
+            let target: ID3D11Texture2D = if let Some(chain) = &swap {
+                chain.GetBuffer(0)?
+            } else {
+                let mut tex = None;
+                let mut td = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    Format: format,
+                    ArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: samples,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as _,
+                    ..Default::default()
+                };
+                dev.CreateTexture2D(&td, None, Some(&mut tex))?;
+                td.BindFlags = 0;
+                td.Usage = D3D11_USAGE_STAGING;
+                td.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+                dev.CreateTexture2D(&td, None, Some(&mut stage))?;
+                tex.unwrap()
+            };
+            let mut rtv = None;
+            dev.CreateRenderTargetView(&target, None, Some(&mut rtv))?;
+            ctx.OMSetRenderTargets(Some(&[rtv.clone()]), None);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: w as f32,
+                Height: h as f32,
+                MaxDepth: 1.,
+                ..Default::default()
+            }]));
+            let mut vs = None;
+            let mut ps = None;
+            dev.CreateVertexShader(
+                include_bytes!(concat!(env!("OUT_DIR"), "/vertex")),
+                None,
+                Some(&mut vs),
+            )?;
+            dev.CreatePixelShader(
+                include_bytes!(concat!(env!("OUT_DIR"), "/pixel")),
+                None,
+                Some(&mut ps),
+            )?;
+            ctx.VSSetShader(vs.as_ref(), None);
+            ctx.PSSetShader(ps.as_ref(), None);
+            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            let sampler = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxLOD: f32::MAX,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxAnisotropy: 1,
+                ..Default::default()
+            };
+            let mut state = None;
+            dev.CreateSamplerState(&sampler, Some(&mut state))?;
+            ctx.PSSetSamplers(0, Some(&[state]));
+            let mut blend = D3D11_BLEND_DESC::default();
+            blend.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_SRC_ALPHA,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: 15,
+            };
+            let mut bs = None;
+            dev.CreateBlendState(&blend, Some(&mut bs))?;
+            ctx.OMSetBlendState(bs.as_ref(), None, u32::MAX);
+            let mut constants = None;
+            dev.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: (UNIFORMS * 4) as u32,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as _,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut constants),
+            )?;
+            ctx.VSSetConstantBuffers(0, Some(&[constants.clone()]));
+            ctx.PSSetConstantBuffers(0, Some(&[constants.clone()]));
+            let mut r = Self {
+                device: dev,
+                ctx,
+                swap,
+                target,
+                stage,
+                constants: constants.unwrap(),
+                textures: vec![],
+                audio: HashMap::new(),
+                masks: HashMap::new(),
+                views: vec![],
+                cursor: [0.; 2],
+                interactive: false,
+                scene: scene.clone(),
+                w,
+                h,
+                converted: false,
+                base: ps.unwrap(),
+                shaders: Default::default(),
+                rtv: rtv.unwrap(),
+                movie_frames: 0,
+                stamp: minute(),
+                dirty: true,
+                animated: true,
+                load: Instant::now(),
+            };
+            r.update(scene)?;
+            Ok(r)
+        }
+    }
+    pub fn update(&mut self, scene: &Scene) -> Result<()> {
+        scene.validate()?;
+        self.shaders.retain(|f, _| {
+            scene
+                .layers
+                .iter()
+                .any(|l| l.glsl.as_ref().filter(|_| l.glsl_enabled) == Some(f))
+        });
+        for f in scene
+            .layers
+            .iter()
+            .filter_map(|l| l.glsl.as_ref().filter(|_| l.glsl_enabled))
+        {
+            if !self.shaders.contains_key(f) {
+                let code = crate::webgl::compile(f)?;
+                let mut shader = None;
+                unsafe {
+                    self.device
+                        .CreatePixelShader(&code, None, Some(&mut shader))?;
+                }
+                self.shaders.insert(f.clone(), shader.unwrap());
+            }
+        }
+        let mut videos = 0;
+        self.converted = false;
+        self.animated = false;
+        let mut next = vec![];
+        let mut memory = 0u64;
+        let mut masks = HashMap::new();
+        let mut views = Vec::with_capacity(scene.layers.len());
+        self.interactive = false;
+        for l in &scene.layers {
+            let mut tex = None;
+            let mut slots = Default::default();
+            let slots_ref: &mut [Option<ID3D11ShaderResourceView>; 8] = &mut slots;
+            if l.visible {
+                self.interactive |= (l.glsl_enabled
+                    && l.glsl
+                        .as_ref()
+                        .is_some_and(|s| s.contains("Mouse") || s.contains("mouse")))
+                    || l.motion.parallax != [0.; 2]
+                    || l.motion.passes.iter().any(|e| e.kind == 6)
+                    || l.motion.emitter.as_ref().is_some_and(|e| e.follow);
+                if let Source::Tex(path, _) = &l.source {
+                    for (pass, slot) in l.motion.passes.iter().zip(slots_ref) {
+                        let Some(name) = &pass.mask else { continue };
+                        let key = (path.clone(), name.clone());
+                        if !masks.contains_key(&key) {
+                            let texture = if let Some(t) = self.masks.remove(&key) {
+                                t
+                            } else {
+                                let asset =
+                                    package::asset(&Source::Tex(path.clone(), name.clone()))?;
+                                ensure!(
+                                    matches!(asset, Asset::Pixels { .. }),
+                                    "Нет пикселей маски"
+                                );
+                                Texture::new(&self.device, asset, [self.w, self.h])?
+                            };
+                            let mut desc = D3D11_TEXTURE2D_DESC::default();
+                            unsafe {
+                                texture.surface.GetDesc(&mut desc);
+                            }
+                            let bpp = match desc.Format {
+                                DXGI_FORMAT_R8_UNORM => 1,
+                                DXGI_FORMAT_R8G8_UNORM => 2,
+                                _ => 4,
+                            };
+                            memory += desc.Width as u64 * desc.Height as u64 * bpp;
+                            ensure!(memory <= 1024 * 1024 * 1024, "Слишком много масок");
+                            masks.insert(key.clone(), texture);
+                        }
+                        *slot = Some(masks[&key].view.clone());
+                    }
+                }
+            }
+            views.push(slots);
+            if l.visible
+                && !matches!(
+                    l.source,
+                    Source::Particles | Source::Shader | Source::Sound(..)
+                )
+            {
+                if let Some(i) = self
+                    .scene
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .position(|(idx, prev)| {
+                        prev.source == l.source
+                            && self.textures.get(idx).is_some_and(Option::is_some)
+                    })
+                {
+                    tex = self.textures[i].take();
+                } else {
+                    let data = match &l.source {
+                        Source::Clock(style) => crate::text::clock(*style),
+                        s => package::asset(s).with_context(|| l.name.clone())?,
+                    };
+                    tex = Some(
+                        Texture::new(&self.device, data, [self.w, self.h])
+                            .with_context(|| l.name.clone())?,
+                    );
+                }
+                if let Some(t) = &tex {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe {
+                        t.surface.GetDesc(&mut desc);
+                    }
+                    memory += desc.Width as u64 * desc.Height as u64 * 4;
+                    ensure!(memory <= 1024 * 1024 * 1024, "Слишком много текстур");
+                    if let Some(m) = &t.movie {
+                        videos += 1;
+                        ensure!(videos <= 4, "Лимит в четыре видеослоя");
+                        self.converted |= m.converted;
+                        m.speed(l.speed);
+                    }
+                }
+            }
+            if l.visible
+                && (l.effect != 0
+                    || l.glsl_enabled
+                    || !l.keys.is_empty()
+                    || l.motion.animated()
+                    || matches!(l.source, Source::Particles | Source::Shader))
+            {
+                self.animated = true;
+            }
+            next.push(tex);
+        }
+        self.audio.retain(|i, _| {
+            scene.layers.get(*i).is_some_and(|l| {
+                l.visible
+                    && self
+                        .scene
+                        .layers
+                        .get(*i)
+                        .is_some_and(|old| old.source == l.source)
+            })
+        });
+        self.scene = scene.clone();
+        self.textures = next;
+        self.views = views;
+        self.masks = masks;
+        self.dirty = true;
+        self.load = Instant::now();
+        Ok(())
+    }
+    pub fn volume(&mut self, level: f32) -> Result<()> {
+        for (i, (t, l)) in self.textures.iter_mut().zip(&self.scene.layers).enumerate() {
+            let gain = level * l.volume.min(100) as f32 / 100.;
+            if l.visible && matches!(l.source, Source::Sound(..)) {
+                if gain > 0.
+                    && let std::collections::hash_map::Entry::Vacant(slot) = self.audio.entry(i)
+                {
+                    let sound = Movie::soundtrack(&package::sound_file(&l.source)?)?;
+                    sound.speed(l.speed);
+                    slot.insert(sound);
+                }
+                if let Some(m) = self.audio.get_mut(&i) {
+                    m.volume(gain)?;
+                }
+            }
+            if let Some(movie) = t.as_mut().and_then(|tex| tex.movie.as_mut()) {
+                movie.volume(gain)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn pause(&self, p: bool) {
+        for t in self.textures.iter().flatten() {
+            if let Some(m) = &t.movie {
+                m.pause(p);
+            }
+        }
+    }
+    pub fn seek(&mut self, t: f32) {
+        self.dirty = true;
+        for tex in self.textures.iter().flatten() {
+            if let Some(m) = &tex.movie {
+                m.seek(t);
+            }
+        }
+    }
+    pub fn idle(&self) -> bool {
+        !self.animated && self.textures.iter().flatten().all(|t| t.movie.is_none())
+    }
+    pub fn draw(&mut self, seconds: f32, fit: usize) -> Result<bool> {
+        let now = minute();
+        let mut changed = self.dirty;
+        let mut any_waiting = false;
+        for (i, t) in self.textures.iter_mut().enumerate() {
+            if let Some(tex) = t {
+                if let Some(movie) = &mut tex.movie {
+                    if movie.update(&tex.surface)? {
+                        changed = true;
+                        tex.ready = true;
+                        self.movie_frames += 1;
+                    }
+                    if !tex.ready {
+                        any_waiting = true;
+                    }
+                } else if now != self.stamp
+                    && let Source::Clock(s) = self.scene.layers[i].source
+                {
+                    *tex = Texture::new(&self.device, crate::text::clock(s), [self.w, self.h])?;
+                    changed = true;
+                }
+            }
+        }
+        self.stamp = now;
+        if any_waiting {
+            ensure!(
+                self.load.elapsed().as_secs() < 10,
+                "Нет кадров от видеодекодера"
+            );
+            return Ok(false);
+        }
+        if !self.animated && !changed {
+            return Ok(false);
+        }
+        self.dirty = false;
+        let aspect = self.w as f32 / self.h as f32;
+        let native = (self
+            .scene
+            .layers
+            .first()
+            .is_some_and(|l| matches!(l.source, Source::File(..) | Source::Tex(..)))
+            && !self.scene.imported)
+            .then(|| self.textures.first()?.as_ref().map(|t| t.aspect))
+            .flatten()
+            .unwrap_or(self.scene.aspect);
+        if self.swap.is_some() && self.interactive {
+            let pos = pointer();
+            for (v, t) in self.cursor.iter_mut().zip(pos) {
+                *v += (t - *v) * 0.28
+            }
+        }
+        let ratio = native / aspect;
+        let (w, h) = match fit {
+            0 => (ratio.max(1.), (1. / ratio).max(1.)),
+            1 => (ratio.min(1.), (1. / ratio).min(1.)),
+            _ => (1., 1.),
+        };
+        unsafe {
+            self.ctx
+                .ClearRenderTargetView(&self.rtv, &[0.006, 0.006, 0.008, 1.]);
+            for (i, l) in self.scene.layers.iter().enumerate() {
+                if !l.visible || matches!(l.source, Source::Sound(..)) {
+                    continue;
+                }
+                let tex = &self.textures[i];
+                let shader = l
+                    .glsl
+                    .as_ref()
+                    .filter(|_| l.glsl_enabled)
+                    .and_then(|f| self.shaders.get(f))
+                    .unwrap_or(&self.base);
+                self.ctx.PSSetShader(shader, None);
+                let kind = match l.source {
+                    Source::Shader => 0.,
+                    Source::Particles => 2.,
+                    _ => 1.,
+                };
+                let mut pose = l.pose(seconds % self.scene.duration, self.scene.duration);
+                let [sx, sy] = l.motion.apply(seconds, &mut pose);
+                let [px, py] = self.cursor;
+                let [mut x, mut y] = [
+                    pose.x * 0.01 * w + px * l.motion.parallax[0],
+                    pose.y * 0.01 * h + py * l.motion.parallax[1],
+                ];
+                let mut params = [0f32; UNIFORMS];
+                params[24] = l.motion.passes.len() as f32;
+                params[25] = px;
+                params[26] = py;
+                for (p, chunk) in l
+                    .motion
+                    .passes
+                    .iter()
+                    .zip(params[28..92].as_chunks_mut::<8>().0)
+                {
+                    chunk[0] = p.kind as f32;
+                    chunk[1] = if p.mask.is_some() { 1. } else { 0. };
+                    chunk[2..].copy_from_slice(&p.args);
+                    let param = if p.kind == 4 { 2 } else { 4 };
+                    chunk[param] *= p.gain;
+                }
+                if !l.motion.passes.is_empty() {
+                    self.ctx.PSSetShaderResources(2, Some(&self.views[i]));
+                }
+                if let Some(e) = &l.motion.emitter {
+                    if e.follow {
+                        x = px;
+                        y = py;
+                    }
+                    params[27] = if e.sphere { 2. } else { 1. };
+                    params[92..94].copy_from_slice(&e.lifetime);
+                    params[94] = e.size_ratio;
+                    params[95] = e.drag;
+                    params[96..98].copy_from_slice(&e.origin);
+                    params[98..100].copy_from_slice(&e.gravity);
+                    params[100..104].copy_from_slice(&e.velocity);
+                    params[104..106].copy_from_slice(&e.fade);
+                    params[106..108].copy_from_slice(&e.oscillate);
+                    params[108..111].copy_from_slice(&e.color_min);
+                    params[111] = e.pulse[0];
+                    params[112..115].copy_from_slice(&e.color_max);
+                    params[115] = e.pulse[1];
+                }
+                let zoom = pose.zoom * 0.01;
+                let crop = tex.as_ref().map_or([1.; 2], |t| t.crop);
+                let layer_h = if i > 0
+                    && !self.scene.imported
+                    && matches!(
+                        l.source,
+                        Source::File(_) | Source::Tex(..) | Source::Clock(_)
+                    ) {
+                    l.width * native / tex.as_ref().unwrap().aspect
+                } else {
+                    l.height
+                };
+                params[..24].copy_from_slice(&[
+                    x,
+                    y,
+                    l.width * zoom * w * sx,
+                    layer_h * zoom * h * sy,
+                    pose.angle.to_radians(),
+                    pose.alpha * 0.01,
+                    kind,
+                    l.style as f32,
+                    seconds,
+                    native,
+                    l.speed,
+                    i as f32,
+                    l.color[0],
+                    l.color[1],
+                    l.color[2],
+                    l.intensity * 0.01,
+                    crop[0],
+                    crop[1],
+                    l.effect as f32,
+                    aspect,
+                    l.size,
+                    l.direction.to_radians(),
+                    l.spread,
+                    self.h as f32,
+                ]);
+                self.ctx
+                    .UpdateSubresource(&self.constants, 0, None, params.as_ptr().cast(), 0, 0);
+                if let Some(t) = tex {
+                    self.ctx.PSSetShaderResources(
+                        0,
+                        Some(&[Some(t.view.clone()), Some(t.view.clone())]),
+                    );
+                } else if l.glsl_enabled {
+                    self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+                }
+                if kind == 2. {
+                    self.ctx.DrawInstanced(4, l.amount as u32, 0, 0);
+                } else {
+                    self.ctx.Draw(4, 0);
+                }
+            }
+            self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+            if !self.masks.is_empty() {
+                self.ctx.PSSetShaderResources(2, Some(&[const { None }; 8]));
+            }
+            if let Some(s) = &self.swap {
+                s.Present(0, DXGI_PRESENT(0)).ok()?;
+            }
+        }
+        Ok(true)
+    }
+    pub fn flush(&self) {
+        unsafe {
+            self.ctx.Flush();
+        }
+    }
+    pub fn pixels(&self) -> Result<Vec<u8>> {
+        let stage = self.stage.as_ref().context("Нет буфера кадра")?;
+        unsafe {
+            self.ctx.CopyResource(stage, &self.target);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx
+                .Map(stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let mut buf = vec![0; self.w as usize * self.h as usize * 4];
+            for (i, row) in buf.chunks_exact_mut(self.w as usize * 4).enumerate() {
+                let p = mapped.pData.cast::<u8>().add(i * mapped.RowPitch as usize);
+                std::ptr::copy_nonoverlapping(p, row.as_mut_ptr(), row.len());
+            }
+            self.ctx.Unmap(stage, 0);
+            for p in buf.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            Ok(buf)
+        }
+    }
+}

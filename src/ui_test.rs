@@ -1,0 +1,156 @@
+use crate::{Engine, app::App};
+use slint::{
+    ComponentHandle, Model, PhysicalSize,
+    platform::{
+        self, WindowAdapter,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    },
+};
+use std::{
+    rc::Rc,
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Offscreen(Rc<MinimalSoftwareWindow>);
+impl platform::Platform for Offscreen {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+#[ignore = "offscreen Slint and D3D11 test"]
+fn ui_snapshots() -> anyhow::Result<()> {
+    let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    platform::set_platform(Box::new(Offscreen(win.clone()))).unwrap();
+    let ui = Engine::new()?;
+    win.set_size(PhysicalSize::new(1050, 680));
+    ui.show()?;
+    let mut app = App::new(&ui, false)?;
+    app.visibility(&ui, true);
+    let snap = |name: &str, a: &mut App| -> anyhow::Result<()> {
+        let now = Instant::now();
+        loop {
+            platform::update_timers_and_animations();
+            a.tick(&ui);
+            if now.elapsed().as_millis() > 350 && !ui.get_busy() {
+                break;
+            }
+            anyhow::ensure!(now.elapsed().as_secs() < 8, "{}", ui.get_message());
+            thread::sleep(Duration::from_millis(12));
+        }
+        let size = win.size();
+        let mut px = vec![slint::Rgb8Pixel::default(); (size.width * size.height) as usize];
+        ui.window().request_redraw();
+        assert!(win.draw_if_needed(|r| {
+            r.render(&mut px, size.width as usize);
+        }));
+        let buf: Vec<_> = px.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        image::save_buffer(
+            format!("target/{name}.png"),
+            &buf,
+            size.width,
+            size.height,
+            image::ColorType::Rgb8,
+        )?;
+        Ok(())
+    };
+    snap("library", &mut app)?;
+    assert_eq!(ui.get_frame().size().width, 800);
+    app.visibility(&ui, false);
+    assert_eq!(ui.get_frame().size().width, 0);
+    app.visibility(&ui, true);
+    snap("restored", &mut app)?;
+    assert_eq!(ui.get_frame().size().width, 800);
+    app.cmd(&ui, "pick", 1)?;
+    app.cmd(&ui, "page", 1)?;
+    app.cmd(&ui, "particles", 0)?;
+    app.change(&ui, "size", 6.);
+    app.change(&ui, "amount", 325.);
+    app.change(&ui, "speed", 0.55);
+    snap("editor", &mut app)?;
+    app.cmd(&ui, "shader", 0)?;
+    app.cmd(&ui, "example", 0)?;
+    snap("webgl", &mut app)?;
+    app.cmd(&ui, "compile", 0)?;
+    assert!(!ui.get_shader_open(), "{}", ui.get_shader_error());
+    snap("compiled", &mut app)?;
+    app.cmd(&ui, "undo", 0)?;
+    app.cmd(&ui, "page", 2)?;
+    snap("settings", &mut app)?;
+    app.cmd(&ui, "settings-tab", 1)?;
+    assert!(!ui.get_sound_on());
+    app.cmd(&ui, "sound", 1)?;
+    app.change(&ui, "volume", 42.);
+    app.cmd(&ui, "sound-window", 1)?;
+    assert_eq!(app.lib.prefs.sound.level(true, false, false, false), 0.105);
+    snap("sound", &mut app)?;
+    let saved: crate::model::Library =
+        serde_json::from_slice(&std::fs::read(crate::model::data().join("library.json"))?)?;
+    assert_eq!(saved.prefs.sound, app.lib.prefs.sound);
+    app.cmd(&ui, "mute", 0)?;
+    assert!(!ui.get_sound_on());
+    app.cmd(&ui, "settings-tab", 0)?;
+    win.set_size(PhysicalSize::new(910, 618));
+    app.cmd(&ui, "page", 1)?;
+    snap("small", &mut app)?;
+    use slint::winit_030::winit::event::WindowEvent::*;
+    app.cmd(&ui, "page", 0)?;
+    let dir = tempfile::tempdir()?;
+    for name in ["a.png", "b.png"] {
+        let p = dir.path().join(name);
+        image::save_buffer(&p, &[24, 54, 93, 255], 1, 1, image::ColorType::Rgba8)?;
+        app.files(&ui, &HoveredFile(p.clone()));
+        assert!(ui.get_dragging());
+        app.files(&ui, &DroppedFile(p));
+        assert!(!ui.get_dragging());
+    }
+    snap("batch", &mut app)?;
+    assert_eq!(app.lib.scenes.len(), 7);
+    app.cmd(&ui, "page", 1)?;
+    app.files(&ui, &DroppedFile(dir.path().join("b.png")));
+    snap("overlay", &mut app)?;
+    assert_eq!(ui.get_layers().row_count(), 2);
+    if let Some(root) = std::env::var_os("EVERENGINE_TEST_MEDIA") {
+        let mut files = Vec::new();
+        crate::package::gather(&std::path::PathBuf::from(root), &mut files, 0);
+        let mp4 = files
+            .iter()
+            .filter_map(|path| crate::package::import(path).ok())
+            .find_map(|s| match &s.layers.first()?.source {
+                crate::model::Source::File(path) if crate::package::ext(path) == "mp4" => {
+                    Some(path.clone())
+                }
+                _ => None,
+            });
+        if let Some(path) = mp4 {
+            app.cmd(&ui, "page", 0)?;
+            app.files(&ui, &DroppedFile(path));
+            let started = Instant::now();
+            loop {
+                platform::update_timers_and_animations();
+                app.tick(&ui);
+                if ui.get_index() == 7 {
+                    app.cmd(&ui, "pick", 6)?;
+                }
+                if ui
+                    .get_tiles()
+                    .iter()
+                    .any(|t| t.index == 7 && t.image.size().width == 288)
+                {
+                    println!(
+                        "MP4 thumbnail visible after switching selection ({:?})",
+                        started.elapsed()
+                    );
+                    break;
+                }
+                anyhow::ensure!(started.elapsed().as_secs() < 16, "No MP4 tile");
+                thread::sleep(Duration::from_millis(12));
+            }
+        }
+    }
+    app.visibility(&ui, false);
+    ui.hide()?;
+    Ok(())
+}
